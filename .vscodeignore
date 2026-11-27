@@ -1,0 +1,8 @@
+src/**
+.vscode/**
+node_modules/**
+out/test/**
+out/smoke/**
+**/*.map
+tsconfig.json
+.vscode-test/**

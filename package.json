@@ -1,0 +1,269 @@
+{
+  "name": "agent-review",
+  "displayName": "Agent Review",
+  "description": "GitHub-style line comments and suggestions on your local code, submitted as one review request to a coding agent.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentReview.addComment",
+        "title": "Add review comment",
+        "category": "Agent Review"
+      },
+      {
+        "command": "agentReview.addSuggestion",
+        "title": "Suggest change",
+        "category": "Agent Review"
+      },
+      {
+        "command": "agentReview.commentSelection",
+        "title": "Comment on selection",
+        "category": "Agent Review",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "agentReview.suggestSelection",
+        "title": "Suggest change on selection",
+        "category": "Agent Review",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "agentReview.editComment",
+        "title": "Edit",
+        "category": "Agent Review",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "agentReview.deleteComment",
+        "title": "Delete comment",
+        "category": "Agent Review",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "agentReview.saveComment",
+        "title": "Save",
+        "category": "Agent Review"
+      },
+      {
+        "command": "agentReview.cancelEdit",
+        "title": "Cancel",
+        "category": "Agent Review"
+      },
+      {
+        "command": "agentReview.resolveThread",
+        "title": "Resolve",
+        "category": "Agent Review",
+        "icon": "$(check)"
+      },
+      {
+        "command": "agentReview.unresolveThread",
+        "title": "Reopen",
+        "category": "Agent Review",
+        "icon": "$(issue-reopened)"
+      },
+      {
+        "command": "agentReview.deleteThread",
+        "title": "Delete thread",
+        "category": "Agent Review",
+        "icon": "$(close)"
+      },
+      {
+        "command": "agentReview.submit",
+        "title": "Submit review",
+        "category": "Agent Review",
+        "icon": "$(send)"
+      },
+      {
+        "command": "agentReview.preview",
+        "title": "Preview review request",
+        "category": "Agent Review",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "agentReview.discardAll",
+        "title": "Discard all review comments",
+        "category": "Agent Review"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "agentReview.addComment",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.addSuggestion",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.editComment",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.deleteComment",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.saveComment",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.cancelEdit",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.resolveThread",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.unresolveThread",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.deleteThread",
+          "when": "false"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "agentReview.addSuggestion",
+          "group": "inline@1",
+          "when": "commentController == agentReview"
+        },
+        {
+          "command": "agentReview.addComment",
+          "group": "inline@2",
+          "when": "commentController == agentReview && !commentIsEmpty"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "agentReview.resolveThread",
+          "group": "inline@1",
+          "when": "commentController == agentReview && commentThread == open"
+        },
+        {
+          "command": "agentReview.unresolveThread",
+          "group": "inline@1",
+          "when": "commentController == agentReview && commentThread == resolved"
+        },
+        {
+          "command": "agentReview.deleteThread",
+          "group": "inline@2",
+          "when": "commentController == agentReview && !commentThreadIsEmpty"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "agentReview.editComment",
+          "group": "inline@1",
+          "when": "commentController == agentReview && comment == note"
+        },
+        {
+          "command": "agentReview.deleteComment",
+          "group": "inline@2",
+          "when": "commentController == agentReview && comment == note"
+        }
+      ],
+      "comments/comment/context": [
+        {
+          "command": "agentReview.cancelEdit",
+          "group": "inline@1",
+          "when": "commentController == agentReview"
+        },
+        {
+          "command": "agentReview.saveComment",
+          "group": "inline@2",
+          "when": "commentController == agentReview"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "agentReview.commentSelection",
+          "group": "agentReview@1",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "agentReview.suggestSelection",
+          "group": "agentReview@2",
+          "when": "resourceScheme == file"
+        }
+      ],
+      "scm/title": [
+        {
+          "command": "agentReview.submit",
+          "group": "navigation",
+          "when": "agentReview.hasComments"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "agentReview.commentSelection",
+        "key": "ctrl+alt+m",
+        "when": "editorTextFocus && resourceScheme == file"
+      },
+      {
+        "command": "agentReview.suggestSelection",
+        "key": "ctrl+alt+s",
+        "when": "editorTextFocus && resourceScheme == file"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Review",
+      "properties": {
+        "agentReview.reviewerName": {
+          "type": "string",
+          "default": "Reviewer",
+          "description": "Name shown on your comments."
+        },
+        "agentReview.preamble": {
+          "type": "string",
+          "editPresentation": "multilineText",
+          "default": "Address every numbered comment below. Each one quotes the code it refers to as `path:line`. A ```suggestion block is the exact replacement for the quoted lines: apply it, or explain why not. When you are done, reply with what you did for each comment number.",
+          "description": "Instructions placed at the top of every review request."
+        },
+        "agentReview.sendCommand": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Optional shell command run on submit, from the workspace root. The review request is on stdin and its path is in `$AGENT_REVIEW_FILE`. Leave empty to only write the file and copy it to the clipboard."
+        },
+        "agentReview.contextLines": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Extra lines of surrounding code quoted before and after each commented range."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "test": "tsc -p . && node --test out/test/*.test.js",
+    "package": "vsce package --no-dependencies --allow-missing-repository",
+    "test:vscode": "tsc -p . && node out/smoke/runSmoke.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "1.90.0",
+    "@vscode/test-electron": "^2.5.2",
+    "typescript": "5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yohanchatelain/agent-review"
+  }
+}
