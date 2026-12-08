@@ -1,15 +1,36 @@
 {
   "name": "agent-review",
-  "displayName": "Agent Review",
-  "description": "GitHub-style line comments and suggestions on your local code, submitted as one review request to a coding agent.",
+  "displayName": "PR Review for Agents",
+  "description": "Comment on your code line by line like a GitHub pull request review, then send every comment to a coding agent as one batch.",
   "version": "0.1.0",
-  "publisher": "local",
+  "publisher": "yohanchatelain",
   "license": "Apache-2.0",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#1f2328",
+    "theme": "dark"
+  },
+  "homepage": "https://github.com/yohanchatelain/agent-review#readme",
+  "bugs": {
+    "url": "https://github.com/yohanchatelain/agent-review/issues"
+  },
+  "keywords": [
+    "code review",
+    "review",
+    "comments",
+    "suggestions",
+    "agent",
+    "ai",
+    "claude",
+    "codex",
+    "copilot"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
   "categories": [
-    "Other"
+    "Other",
+    "AI"
   ],
   "main": "./out/extension.js",
   "activationEvents": [
@@ -249,21 +270,24 @@
       }
     }
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yohanchatelain/agent-review"
+  },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
     "test": "tsc -p . && node --test out/test/*.test.js",
-    "package": "vsce package --no-dependencies --allow-missing-repository",
-    "test:vscode": "tsc -p . && node out/smoke/runSmoke.js"
+    "test:vscode": "tsc -p . && node out/smoke/runSmoke.js",
+    "test:vscode:headless": "xvfb-run -a npm run test:vscode",
+    "package": "vsce package"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "1.90.0",
     "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^4.1.1",
     "typescript": "5.9.3"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/yohanchatelain/agent-review"
   }
 }

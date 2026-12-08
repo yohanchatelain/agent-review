@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from "node:assert/strict";
-import { fence, locate, renderReview, suggestionBody, StoredThread } from '../render';
+import { fence, lineLabel, locate, renderReview, suggestionBody, suggestionDiff, StoredThread } from '../render';
 
 test('locate keeps the original position when it still matches', () => {
   assert.equal(locate(['a', 'b', 'a', 'b'], ['a', 'b'], 2), 2);
@@ -51,4 +51,62 @@ test('renderReview flags code that disappeared', () => {
   );
   assert.match(md, /no longer in the file/);
   assert.match(md, /\*\*Me:\*\*\n\nx/);
+});
+
+test('locate handles edge cases', () => {
+  assert.equal(locate([], ['a'], 0), -1, 'empty file');
+  assert.equal(locate(['a'], ['a', 'b'], 0), -1, 'snippet longer than the file');
+  assert.equal(locate(['x', 'a'], ['a'], 50), 1, 'hint past the end');
+  assert.equal(locate(['x', 'y'], [], 5), 1, 'empty snippet clamps the hint');
+  assert.equal(locate(['a', 'x', 'x', 'a'], ['a'], 2), 3, 'ties go to the later match only if nearer');
+  assert.equal(locate(['a', 'x', 'a'], ['a'], 1), 0, 'equal distance: first match');
+});
+
+test('lineLabel is 1-based', () => {
+  assert.equal(lineLabel(0, 0), '1');
+  assert.equal(lineLabel(4, 6), '5-7');
+});
+
+test('suggestion body survives code that contains a fence', () => {
+  const body = suggestionBody(['```js', 'x', '```']);
+  assert.equal(body, '````suggestion\n```js\nx\n```\n````');
+  assert.match(suggestionDiff(body, ['old']), /^\*\*Suggested change\*\*\n\n````diff\n- old\n\+ ```js\n\+ x\n\+ ```\n````$/);
+});
+
+test('suggestionDiff turns each suggestion block into a diff and keeps other text', () => {
+  const raw = 'Before.\n\n```suggestion\nnew\n```\n\nAfter.';
+  assert.equal(suggestionDiff(raw, ['old']), 'Before.\n\n**Suggested change**\n\n```diff\n- old\n+ new\n```\n\nAfter.');
+  assert.equal(suggestionDiff('```suggestion\n```', ['old']), '**Suggested change**\n\n```diff\n- old\n```', 'empty suggestion deletes');
+  assert.equal(suggestionDiff('no blocks', ['old']), 'no blocks');
+  assert.equal(suggestionDiff('```js\nx\n```', ['old']), '```js\nx\n```', 'other fences untouched');
+});
+
+test('renderReview pads line numbers to the widest one', () => {
+  const t: StoredThread = { id: '1', file: 'a', start: 8, end: 9, snippet: ['p', 'q'], resolved: false, notes: [{ author: 'Me', body: 'n' }] };
+  const md = renderReview(
+    [{ thread: t, start: 8, end: 9, found: true, quote: { firstLine: 8, lines: ['p', 'q'] }, language: '' }],
+    { preamble: '', verdict: 'Comment', summary: '', workspace: '/w' },
+  );
+  assert.match(md, /\n 9 \| p\n10 \| q\n/);
+});
+
+test('renderReview header: optional parts and no blank-line runs', () => {
+  const t: StoredThread = { id: '1', file: 'a', start: 0, end: 0, snippet: ['x'], resolved: false, notes: [{ author: 'Me', body: '\n\nbody\n\n\n' }] };
+  const item = { thread: t, start: 0, end: 0, found: true, quote: { firstLine: 0, lines: ['x'] }, language: 'go' };
+  const bare = renderReview([item], { preamble: '  ', verdict: 'Approve', summary: ' ', workspace: '/w' });
+  assert.doesNotMatch(bare, /## Summary/);
+  assert.doesNotMatch(bare, /- Git:/);
+  assert.doesNotMatch(bare, /\n\n\n/);
+  assert.ok(bare.endsWith('body\n'));
+  const full = renderReview([item], { preamble: 'P', verdict: 'Approve', summary: '', workspace: '/w', git: 'branch `main` at `abc`' });
+  assert.match(full, /^# Code review request\n\nP\n\n- Workspace: `\/w`\n- Git: branch `main` at `abc`\n- Verdict: Approve\n- Comments: 1\n/);
+});
+
+test('renderReview fences quotes that contain backticks', () => {
+  const t: StoredThread = { id: '1', file: 'a.md', start: 0, end: 0, snippet: ['```'], resolved: false, notes: [{ author: 'Me', body: 'n' }] };
+  const md = renderReview(
+    [{ thread: t, start: 0, end: 0, found: true, quote: { firstLine: 0, lines: ['```'] }, language: 'markdown' }],
+    { preamble: '', verdict: 'Comment', summary: '', workspace: '/w' },
+  );
+  assert.match(md, /````markdown\n1 \| ```\n````/);
 });
