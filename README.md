@@ -76,6 +76,9 @@ npm run package               # build the .vsix
 
 Press F5 in VS Code to launch the extension in a development window.
 
+To release, bump the version and push the tag (`npm version patch && git push --follow-tags`).
+The `publish` workflow runs the tests and publishes to the Marketplace through Trusted Publishing.
+
 ## License
 
 [Apache-2.0](LICENSE)
