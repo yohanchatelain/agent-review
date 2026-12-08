@@ -1,8 +1,8 @@
 {
-  "name": "agent-review",
+  "name": "pr-review-for-agents",
   "displayName": "PR Review for Agents",
   "description": "Comment on your code line by line like a GitHub pull request review, then send every comment to a coding agent as one batch.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "yohanchatelain",
   "license": "Apache-2.0",
   "icon": "images/icon.png",
