@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0
+## 0.1.1
 
-First release.
+First release. (0.1.0 was tagged but never published: the extension name `agent-review` was taken.)
 
 - Line and range comments on local files, in editors and in the working-tree side of diff editors.
 - `suggestion` blocks, shown as a diff against the commented lines.
