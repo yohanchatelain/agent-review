@@ -15,4 +15,6 @@ jobs:
       - name: Unit tests
         run: npm test
       - name: Integration test in VS Code
-        run: xvfb-run -a npm run test:vscode
+        run: npm run test:vscode:headless
+      - name: Package
+        run: npx vsce package

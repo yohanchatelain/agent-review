@@ -1,8 +1,14 @@
 src/**
 .vscode/**
+.vscode-test/**
+.github/**
+.agent-review/**
 node_modules/**
 out/test/**
 out/smoke/**
 **/*.map
+**/*.ts
 tsconfig.json
-.vscode-test/**
+images/icon.svg
+*.vsix
+.gitignore

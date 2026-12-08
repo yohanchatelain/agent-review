@@ -7,10 +7,10 @@ import {
   ReviewFile,
   RenderedThread,
   StoredThread,
-  fence,
   locate,
   renderReview,
   suggestionBody,
+  suggestionDiff,
 } from './render';
 
 const run = promisify(execFile);
@@ -66,6 +66,24 @@ function root(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 }
 
+/**
+ * How a file is recorded: relative to the first workspace folder, absolute otherwise.
+ * (asRelativePath would make it relative to whichever folder holds it, and the
+ * folder would be lost when the path is read back.)
+ */
+function storedPath(uri: vscode.Uri): string {
+  const first = vscode.workspace.workspaceFolders?.[0];
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (first && folder && folder.uri.toString() === first.uri.toString()) {
+    return path.relative(first.uri.fsPath, uri.fsPath).split(path.sep).join('/');
+  }
+  return uri.fsPath;
+}
+
+function uriOf(file: string): vscode.Uri {
+  return vscode.Uri.file(path.isAbsolute(file) ? file : path.join(root() ?? '', file));
+}
+
 function rangeOf(thread: vscode.CommentThread): vscode.Range {
   const r: vscode.Range | undefined = thread.range;
   return r ?? new vscode.Range(0, 0, 0, 0);
@@ -77,20 +95,16 @@ function textOf(body: string | vscode.MarkdownString): string {
 
 /** Show ```suggestion blocks as a GitHub-like diff against the commented lines. */
 function display(raw: string, thread: vscode.CommentThread): vscode.MarkdownString {
-  const old = threads.get(thread)?.snippet ?? [];
-  const re = /^(`{3,})suggestion[ \t]*\n([\s\S]*?)\n?^\1[ \t]*$/gm;
-  const text = raw.replace(re, (_m, _f, body: string) => {
-    const diff = [...old.map((l) => `- ${l}`), ...(body === '' ? [] : body.split('\n')).map((l) => `+ ${l}`)].join('\n');
-    const f = fence(diff);
-    return `**Suggested change**\n\n${f}diff\n${diff}\n${f}`;
-  });
-  const md = new vscode.MarkdownString(text);
+  const md = new vscode.MarkdownString(suggestionDiff(raw, threads.get(thread)?.snippet ?? []));
   md.supportThemeIcons = false;
   return md;
 }
 
 async function linesOf(uri: vscode.Uri): Promise<{ lines: string[]; language: string }> {
   const doc = await vscode.workspace.openTextDocument(uri);
+  // VS Code keeps a deleted file's text in memory: only trust it if the file is on
+  // disk or has unsaved edits.
+  if (uri.scheme === 'file' && !doc.isDirty) await vscode.workspace.fs.stat(uri);
   return { lines: doc.getText().split(/\r?\n/), language: doc.languageId };
 }
 
@@ -156,7 +170,7 @@ function snapshot(): StoredThread[] {
     const r = rangeOf(thread);
     out.push({
       id: meta.id,
-      file: vscode.workspace.asRelativePath(thread.uri, false),
+      file: storedPath(thread.uri),
       start: r.start.line,
       end: r.end.line,
       snippet: meta.snippet,
@@ -167,10 +181,15 @@ function snapshot(): StoredThread[] {
   return out;
 }
 
+/** Settles once saved threads are restored. Saving or reading threads before that
+ * would see only part of them, and a save would drop the rest from disk. */
+let restored: Promise<void> = Promise.resolve();
+
 let saveChain = Promise.resolve();
 function save(): Promise<void> {
   refreshStatus();
   saveChain = saveChain
+    .then(() => restored)
     .then(async () => {
       const dir = await ensureStateDir();
       if (!dir) return;
@@ -191,7 +210,7 @@ async function restore() {
     return;
   }
   for (const t of data.threads ?? []) {
-    const uri = vscode.Uri.file(path.isAbsolute(t.file) ? t.file : path.join(root()!, t.file));
+    const uri = uriOf(t.file);
     let start = t.start;
     try {
       const { lines } = await linesOf(uri);
@@ -224,10 +243,11 @@ function refreshStatus() {
 // ---------- review request ----------
 
 async function collect(): Promise<RenderedThread[]> {
+  await restored;
   const contextLines = Math.max(0, config().get<number>('contextLines') ?? 0);
   const items: RenderedThread[] = [];
   for (const t of snapshot().filter((t) => !t.resolved)) {
-    const uri = vscode.Uri.file(path.isAbsolute(t.file) ? t.file : path.join(root() ?? '', t.file));
+    const uri = uriOf(t.file);
     let lines: string[] = [];
     let language = '';
     try {
@@ -304,29 +324,33 @@ function sendTo(command: string, file: string, md: string): Promise<void> {
   });
 }
 
-async function submit() {
-  const verdict = await vscode.window.showQuickPick(
-    [
-      { label: 'Request changes', description: 'The agent should change the code' },
-      { label: 'Comment', description: 'Questions or remarks; changes optional' },
-      { label: 'Approve', description: 'Looks good; comments are minor' },
-    ],
-    { title: 'Submit review', placeHolder: 'Verdict' },
-  );
-  if (!verdict) return;
-  const summary = await vscode.window.showInputBox({
-    title: 'Submit review',
-    prompt: 'Overall instructions for the agent (optional)',
-    ignoreFocusOut: true,
-  });
-  if (summary === undefined) return;
+type After = 'resolve' | 'delete';
 
-  const built = await build(verdict.label, summary);
-  if (!built) return;
+interface SubmitArgs {
+  verdict: string;
+  summary?: string;
+  after?: After;
+}
+
+/**
+ * Submit the review. From the UI it asks for a verdict and a summary; called with
+ * SubmitArgs (scripts, tests) it asks nothing and does not wait on the final notice.
+ * Returns the path of the written request.
+ */
+async function submit(args?: unknown): Promise<string | undefined> {
+  const given = isSubmitArgs(args) ? args : undefined;
+  const asked = given ? undefined : await askVerdict();
+  if (!given && !asked) return undefined;
+  const { verdict, summary } = given
+    ? { verdict: given.verdict, summary: given.summary ?? '' }
+    : asked!;
+
+  const built = await build(verdict, summary);
+  if (!built) return undefined;
   const dir = await ensureStateDir();
   if (!dir) {
     vscode.window.showErrorMessage('Agent Review: open a folder first.');
-    return;
+    return undefined;
   }
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
   const file = path.join(dir, `review-${stamp}.md`);
@@ -346,6 +370,10 @@ async function submit() {
     }
   }
 
+  if (given) {
+    if (given.after) await afterSubmit(given.after);
+    return file;
+  }
   const choice = await vscode.window.showInformationMessage(
     `Review with ${built.count} comment${built.count === 1 ? '' : 's'} saved${sent} and copied to the clipboard.`,
     'Open',
@@ -354,14 +382,46 @@ async function submit() {
   );
   if (choice === 'Open') {
     await vscode.window.showTextDocument(vscode.Uri.file(file), { viewColumn: vscode.ViewColumn.Beside });
-  } else if (choice === 'Resolve submitted' || choice === 'Delete submitted') {
-    for (const thread of [...threads.keys()]) {
-      if (thread.contextValue === 'resolved' || thread.comments.length === 0) continue;
-      if (choice === 'Resolve submitted') setResolved(thread, true);
-      else removeThread(thread);
-    }
-    await save();
+  } else if (choice === 'Resolve submitted') {
+    await afterSubmit('resolve');
+  } else if (choice === 'Delete submitted') {
+    await afterSubmit('delete');
   }
+  return file;
+}
+
+function isSubmitArgs(a: unknown): a is SubmitArgs {
+  // The Source Control title bar passes its own object: only take ours.
+  return typeof a === 'object' && a !== null && typeof (a as SubmitArgs).verdict === 'string';
+}
+
+/** Resolve or delete every open thread (all of them were in the request). */
+async function afterSubmit(after: After) {
+  for (const thread of [...threads.keys()]) {
+    if (thread.contextValue === 'resolved' || thread.comments.length === 0) continue;
+    if (after === 'resolve') setResolved(thread, true);
+    else removeThread(thread);
+  }
+  await save();
+}
+
+async function askVerdict(): Promise<{ verdict: string; summary: string } | undefined> {
+  const verdict = await vscode.window.showQuickPick(
+    [
+      { label: 'Request changes', description: 'The agent should change the code' },
+      { label: 'Comment', description: 'Questions or remarks; changes optional' },
+      { label: 'Approve', description: 'Looks good; comments are minor' },
+    ],
+    { title: 'Submit review', placeHolder: 'Verdict' },
+  );
+  if (!verdict) return undefined;
+  const summary = await vscode.window.showInputBox({
+    title: 'Submit review',
+    prompt: 'Overall instructions for the agent (optional)',
+    ignoreFocusOut: true,
+  });
+  if (summary === undefined) return undefined;
+  return { verdict: verdict.label, summary };
 }
 
 // ---------- comment actions ----------
@@ -480,15 +540,18 @@ export function activate(context: vscode.ExtensionContext) {
 
   cmd('agentReview.submit', submit);
   cmd('agentReview.preview', preview);
-  cmd('agentReview.discardAll', async () => {
-    const ok = await vscode.window.showWarningMessage('Delete every Agent Review comment?', { modal: true }, 'Delete');
-    if (ok !== 'Delete') return;
+  cmd('agentReview.discardAll', async (force?: unknown) => {
+    // `force === true` (scripts, tests) skips the confirmation.
+    if (force !== true) {
+      const ok = await vscode.window.showWarningMessage('Delete every Agent Review comment?', { modal: true }, 'Delete');
+      if (ok !== 'Delete') return;
+    }
     for (const thread of [...threads.keys()]) removeThread(thread);
     return save();
   });
 
   context.subscriptions.push(controller, statusItem, output);
-  restore().catch((e) => output.appendLine(`restore failed: ${e}`));
+  restored = restore().catch((e) => output.appendLine(`restore failed: ${e}`));
 }
 
 export function deactivate() {}

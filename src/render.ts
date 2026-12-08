@@ -103,6 +103,19 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
 }
 
+/**
+ * Replace each ```suggestion block in `raw` with a diff from `old` (the commented
+ * lines) to the suggested lines, as GitHub shows it.
+ */
+export function suggestionDiff(raw: string, old: string[]): string {
+  const re = /^(`{3,})suggestion[ \t]*\n([\s\S]*?)\n?^\1[ \t]*$/gm;
+  return raw.replace(re, (_m, _f, body: string) => {
+    const diff = [...old.map((l) => `- ${l}`), ...(body === '' ? [] : body.split('\n')).map((l) => `+ ${l}`)].join('\n');
+    const f = fence(diff);
+    return `**Suggested change**\n\n${f}diff\n${diff}\n${f}`;
+  });
+}
+
 /** Body pre-filled by "Suggest change": the current code inside a suggestion fence. */
 export function suggestionBody(lines: string[]): string {
   const text = lines.join('\n');

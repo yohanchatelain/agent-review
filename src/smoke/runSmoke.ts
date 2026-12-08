@@ -1,22 +1,54 @@
-// Downloads VS Code (cached in .vscode-test/) and runs the integration test in a fresh workspace.
+// Downloads VS Code (cached in .vscode-test/) and runs the integration suites, each in
+// a fresh workspace. Set VSCODE_EXECUTABLE to use an installed VS Code instead.
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { runTests } from '@vscode/test-electron';
 
+const root = path.resolve(__dirname, '../..');
+
+function tempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'agent-review-'));
+}
+
+async function launch(suite: string, open: string): Promise<void> {
+  await runTests({
+    extensionDevelopmentPath: root,
+    extensionTestsPath: path.join(__dirname, 'index'),
+    extensionTestsEnv: { AGENT_REVIEW_SUITE: suite },
+    launchArgs: [open, '--disable-extensions', '--disable-workspace-trust'],
+    vscodeExecutablePath: process.env.VSCODE_EXECUTABLE || undefined,
+  });
+}
+
 async function main() {
-  const root = path.resolve(__dirname, '../..');
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-review-'));
-  fs.writeFileSync(path.join(ws, 'a.ts'), 'function f(x: number) {\n  const y = x + 1;\n  return y;\n}\n');
+  const made: string[] = [];
+  const dir = () => {
+    const d = tempDir();
+    made.push(d);
+    return d;
+  };
   try {
-    await runTests({
-      extensionDevelopmentPath: root,
-      extensionTestsPath: path.join(__dirname, 'index'),
-      launchArgs: [ws, '--disable-extensions', '--disable-workspace-trust'],
-      vscodeExecutablePath: process.env.VSCODE_EXECUTABLE || undefined,
-    });
+    await launch('main', dir());
+
+    // Restore: two launches on the same folder, changing files in between.
+    const ws = dir();
+    await launch('restore-1', ws);
+    fs.writeFileSync(path.join(ws, 'r.ts'), 'new 1\nnew 2\n' + fs.readFileSync(path.join(ws, 'r.ts'), 'utf8'));
+    fs.rmSync(path.join(ws, 'gone.ts'));
+    await launch('restore-2', ws);
+
+    // Multi-root workspace.
+    const outer = dir();
+    const a = path.join(outer, 'first');
+    const b = path.join(outer, 'second');
+    fs.mkdirSync(a);
+    fs.mkdirSync(b);
+    const file = path.join(outer, 'two.code-workspace');
+    fs.writeFileSync(file, JSON.stringify({ folders: [{ path: a }, { path: b }] }));
+    await launch('multiroot', file);
   } finally {
-    fs.rmSync(ws, { recursive: true, force: true });
+    for (const d of made) fs.rmSync(d, { recursive: true, force: true });
   }
 }
 

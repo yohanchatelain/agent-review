@@ -1,4 +1,4 @@
-# Agent Review
+# PR Review for Agents
 
 GitHub-style pull request review on your local code, for coding agents. Comment on lines, propose
 suggestions, then submit everything as one review request that an agent can act on. Nothing is
@@ -33,20 +33,49 @@ The instructions at the top come from `agentReview.preamble`.
 ## Sending to an agent
 
 Leave `agentReview.sendCommand` empty and paste the request, or point an agent at
-`.agent-review/latest.md`. To send it automatically, set a shell command that reads the request
-from stdin (its path is also in `$AGENT_REVIEW_FILE`). Example for agora (untested; the sender
-must be enrolled and the recipient must accept `review_result`):
+`.agent-review/latest.md`. To send it automatically, set a shell command. It runs from the
+workspace root with the request on stdin and its path in `$AGENT_REVIEW_FILE`. Examples:
 
 ```sh
-python3 -c 'import json,sys,uuid; print(json.dumps({"to":"claude","type":"review_result","body":sys.stdin.read(),"message_id":uuid.uuid4().hex}))' | ~/Work/agora/bin/agora call me post -
+# Append to a file an agent watches
+cat >> ~/inbox/reviews.md
+# Hand the file to a CLI agent
+my-agent --task-file "$AGENT_REVIEW_FILE"
 ```
+
+If the command fails, the request is still saved and on the clipboard, and its output is in the
+**Agent Review** output channel.
+
+## Settings
+
+| Setting | Default | |
+| --- | --- | --- |
+| `agentReview.reviewerName` | `Reviewer` | Name shown on your comments. |
+| `agentReview.preamble` | instructions to address each numbered comment | Text at the top of every request. |
+| `agentReview.sendCommand` | empty | Shell command run on submit (see above). |
+| `agentReview.contextLines` | `0` | Lines of surrounding code quoted before and after each comment. |
+
+## Notes and limitations
+
+- Only files on disk (`file:` scheme) can be commented: not untitled editors, and not the old
+  side of a Git diff.
+- In a multi-root workspace, review state lives in the first folder. Files in other folders are
+  recorded by absolute path.
+- A comment re-anchors by finding its exact lines again. If they were edited, it keeps its old
+  position and the request quotes the old code with a warning.
 
 ## Develop
 
 ```sh
 npm install
-npm test            # compile + unit tests
+npm test                      # compile + unit tests
+npm run test:vscode           # integration tests in a downloaded VS Code (opens windows)
+npm run test:vscode:headless  # same, on a virtual display (needs xvfb-run)
+npm run package               # build the .vsix
 ```
 
-Press F5 in VS Code to launch it in a development window. To install it in your own VS Code:
-`npx @vscode/vsce package` then `code --install-extension agent-review-0.1.0.vsix`.
+Press F5 in VS Code to launch the extension in a development window.
+
+## License
+
+[Apache-2.0](LICENSE)
