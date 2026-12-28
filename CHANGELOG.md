@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- With no folder open (a single-file window), review state goes to the extension's global storage
+  directory instead of being silently dropped, so comments are saved automatically. Files are
+  recorded by absolute path in that mode.
+
 ## 0.1.1
 
 First release. (0.1.0 was tagged but never published: the extension name `agent-review` was taken.)
