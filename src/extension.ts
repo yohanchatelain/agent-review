@@ -62,8 +62,12 @@ function author(): vscode.CommentAuthorInformation {
   return { name: config().get<string>('reviewerName') || 'Reviewer' };
 }
 
+let fallbackRoot: string | undefined;
+
+/** Workspace root, or the extension's global storage when no folder is open:
+ * without a fallback, saving would silently do nothing in a single-file window. */
 function root(): string | undefined {
-  return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? fallbackRoot;
 }
 
 /**
@@ -470,6 +474,7 @@ function updateNote(note: Note, fn: (n: Note) => void) {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+  fallbackRoot = context.globalStorageUri.fsPath;
   output = vscode.window.createOutputChannel('Agent Review');
   controller = vscode.comments.createCommentController(CONTROLLER, 'Agent Review');
   controller.options = {

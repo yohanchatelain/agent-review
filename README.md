@@ -61,6 +61,9 @@ If the command fails, the request is still saved and on the clipboard, and its o
   side of a Git diff.
 - In a multi-root workspace, review state lives in the first folder. Files in other folders are
   recorded by absolute path.
+- With no folder open (a single file), review state goes to the extension's global storage
+  directory instead of `.agent-review`, and files are recorded by absolute path. State saved this
+  way is not shared with a folder window: open the folder to see those comments there.
 - A comment re-anchors by finding its exact lines again. If they were edited, it keeps its old
   position and the request quotes the old code with a warning.
 
