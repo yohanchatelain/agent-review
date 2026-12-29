@@ -3,6 +3,7 @@
 //   AGENT_REVIEW_SUITE=main code --extensionDevelopmentPath=. --extensionTestsPath=out/smoke <empty folder>
 import * as damaged from './damaged';
 import * as main from './main';
+import * as nofolder from './nofolder';
 import * as restore from './restore';
 import * as multiroot from './multiroot';
 
@@ -17,6 +18,8 @@ export async function run(): Promise<void> {
       return restore.runSecond();
     case 'multiroot':
       return multiroot.run();
+    case 'nofolder':
+      return nofolder.run();
     case 'damaged-truncated':
     case 'damaged-partial':
       return damaged.run(suite);

@@ -6,6 +6,8 @@ import { Anchor, Selection } from './anchor';
 export interface ReviewNote {
   author: string;
   body: string;
+  /** Written by the agent, not by the reviewer. */
+  agent?: boolean;
 }
 
 export interface StoredThread {
@@ -61,6 +63,8 @@ export interface RenderedThread {
   /** Lines to quote (current file content, or the old snippet if not found). */
   quote: { firstLine: number; lines: string[] };
   language: string;
+  /** File in which the agent can answer. */
+  replyFile?: string;
   /** Where the selected text is now, for a comment on part of the lines. */
   selection?: Selection;
   /** The comment is on this git version of the file ('' or '~': the staged one). */
@@ -71,6 +75,11 @@ export interface RenderedThread {
   uncertain?: boolean;
   /** The editor has changes to this file that are not on disk. */
   unsaved?: boolean;
+}
+
+/** The agent had the last word: the thread waits for the reviewer, not for the agent. */
+export function isAnswered(t: StoredThread): boolean {
+  return t.notes[t.notes.length - 1]?.agent === true;
 }
 
 /** Whether `t`, read from disk, has everything needed to restore it. */
@@ -112,6 +121,14 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
   if (opts.git) out.push(`- Git: ${opts.git}`);
   out.push(`- Verdict: ${opts.verdict}`);
   out.push(`- Comments: ${items.length}`, '');
+  if (items.some((i) => i.replyFile)) {
+    out.push(
+      '## How to answer',
+      '',
+      'Each comment names a reply file (relative paths start at the workspace). To answer the comment, write your reply there as plain Markdown: what you did, why you did not, or a question. The reviewer sees it in the comment thread. Write each file once, in one go; it disappears when it has been read. Do not edit the other files in that folder.',
+      '',
+    );
+  }
   if (opts.summary.trim()) out.push('## Summary', '', opts.summary.trim(), '');
 
   items.forEach((item, n) => {
@@ -162,6 +179,7 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
       const body = note.body.trim();
       out.push(multi ? `**${note.author}:**\n\n${body}` : body, '');
     }
+    if (item.replyFile) out.push(`Reply file: \`${item.replyFile}\``, '');
   });
   for (const { name, language, text } of opts.texts ?? []) {
     const f = fence(text);

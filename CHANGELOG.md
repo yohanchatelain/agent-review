@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Submit can hand the review to an agent directly: one already running in a VS Code terminal, a new
+  terminal (Claude Code or Codex, more with `agentReview.agents`), or the Claude Code or Codex panel.
+- Threads show where they stand, in their title and with a coloured bar beside their lines: open
+  (yellow), answered (blue) or resolved (green). Threads whose text was removed or rewritten say
+  that they are outdated.
+
+- The agent can answer in the comment threads: the request names a reply file for each comment, and
+  what the agent writes there shows up in the thread. **Go to next agent reply** walks through the
+  answers. Answered threads are left out of the next request until you reply.
+
 - Comment on part of a line: the selected text is highlighted, named in the thread title, and quoted
   in the request with its columns (`notes.md:12:18-44`).
 - Comment in untitled editors (the request includes their whole text) and on the old side of Git

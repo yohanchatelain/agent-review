@@ -1,14 +1,17 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs/promises';
+import { constants, mkdirSync, watch } from 'fs';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { Agent, agentIn, parsePs, promptFor } from './agents';
 import { Anchor, Selection, capture, findSelection, relocate, select, shift, shiftSelection } from './anchor';
 import {
   ReviewFile,
   RenderedThread,
   RenderOptions,
   StoredThread,
+  isAnswered,
   isStoredThread,
   renderReview,
   suggestionBody,
@@ -18,6 +21,8 @@ import {
 const run = promisify(execFile);
 const CONTROLLER = 'agentReview';
 const STATE_DIR = '.agent-review';
+/** Inside STATE_DIR: the agent answers thread `<id>` by writing `<id>.md` here. */
+const REPLIES_DIR = 'replies';
 
 let nextNoteId = 1;
 
@@ -33,7 +38,10 @@ class Note implements vscode.Comment {
     public mode: vscode.CommentMode,
     public author: vscode.CommentAuthorInformation,
     public parent: vscode.CommentThread,
+    /** Written by the agent: can be deleted but not edited. */
+    readonly agent = false,
   ) {
+    if (agent) this.contextValue = 'agentNote';
     this.draft = mode === vscode.CommentMode.Editing;
     this.body = this.draft ? raw : display(raw, parent);
   }
@@ -67,6 +75,11 @@ let statusItem: vscode.StatusBarItem;
 let output: vscode.OutputChannel;
 let highlight: vscode.TextEditorDecorationType;
 
+/** Where a thread stands. Colours are contributed in package.json as `agentReview.<state>`. */
+type State = 'open' | 'answered' | 'resolved';
+const STATE_LABEL: Record<State, string> = { open: '🟡 Open', answered: '🔵 Answered', resolved: '🟢 Resolved' };
+let stateBars: Record<State, vscode.TextEditorDecorationType>;
+
 // ---------- helpers ----------
 
 function config() {
@@ -78,6 +91,7 @@ function author(): vscode.CommentAuthorInformation {
 }
 
 let fallbackRoot: string | undefined;
+let memory: vscode.Memento;
 
 /** Workspace root, or the extension's global storage when no folder is open:
  * without a fallback, saving would silently do nothing in a single-file window. */
@@ -188,17 +202,22 @@ function newThread(uri: vscode.Uri, range: vscode.Range, expanded: boolean): vsc
   return thread;
 }
 
-/** Say which part of the lines the thread is about. */
+/** Say where the thread stands, and which part of the lines it is about. */
 function labelThread(thread: vscode.CommentThread, meta: ThreadMeta) {
-  if (meta.selected === undefined) return;
-  const text = meta.selected.replace(/\s+/g, ' ').trim();
-  thread.label = `Agent Review: “${text.length > 60 ? `${text.slice(0, 59)}…` : text}”`;
+  let label = thread.comments.length > 0 ? STATE_LABEL[stateOf(thread)] : 'Agent Review';
+  // VS Code leaves the thread wherever the edit put it, which can be next to unrelated code.
+  if (meta.lost) label += ' (outdated: this text was removed or rewritten)';
+  if (meta.selected !== undefined) {
+    const text = meta.selected.replace(/\s+/g, ' ').trim();
+    label += `: “${text.length > 60 ? `${text.slice(0, 59)}…` : text}”`;
+  }
+  if (thread.label !== label) thread.label = label;
 }
 
 function removeThread(thread: vscode.CommentThread) {
   threads.delete(thread);
   thread.dispose();
-  refreshHighlights();
+  refreshMarks();
 }
 
 // ---------- following the code ----------
@@ -251,19 +270,33 @@ function onEdit(e: vscode.TextDocumentChangeEvent) {
     if (to) moveTo(thread, meta, lines, to.start, to.end, changes);
     else findAgain(thread, meta, lines);
   }
-  refreshHighlights();
+  refreshMarks();
 }
 
 /** The file may have changed on disk while it was closed. */
 function onOpen(doc: vscode.TextDocument) {
   const lines = docLines(doc);
   for (const [thread, meta] of threadsIn(doc)) findAgain(thread, meta, lines);
-  refreshHighlights();
+  refreshMarks();
 }
 
-/** Mark the exact text of comments on part of a line: VS Code only marks whole lines. */
-function refreshHighlights() {
+function stateOf(thread: vscode.CommentThread): State {
+  if (thread.contextValue === 'resolved') return 'resolved';
+  return (thread.comments[thread.comments.length - 1] as Note | undefined)?.agent ? 'answered' : 'open';
+}
+
+/** Show where each thread stands, in its title and beside its lines, and mark the exact
+ * text of comments on part of a line: VS Code only marks whole lines. */
+function refreshMarks() {
+  for (const [thread, meta] of threads) labelThread(thread, meta);
   for (const editor of vscode.window.visibleTextEditors) {
+    const placed = threadsIn(editor.document).filter(([thread, m]) => !m.lost && thread.comments.length > 0);
+    for (const state of Object.keys(stateBars) as State[]) {
+      editor.setDecorations(
+        stateBars[state],
+        placed.filter(([thread]) => stateOf(thread) === state).map(([, m]) => new vscode.Range(m.anchor.start, 0, m.anchor.end, 0)),
+      );
+    }
     const ranges = threadsIn(editor.document)
       .filter(([thread, m]) => !m.lost && !m.selectionLost && thread.comments.length > 0 && thread.contextValue !== 'resolved')
       .flatMap(([, { anchor, selection: s }]) =>
@@ -296,7 +329,7 @@ function snapshot(): StoredThread[] {
   for (const [thread, meta] of threads) {
     const notes = (thread.comments as Note[])
       .filter((c) => !c.draft && c.raw.trim() !== '')
-      .map((c) => ({ author: c.author.name, body: c.raw }));
+      .map((c) => ({ author: c.author.name, body: c.raw, ...(c.agent && { agent: true }) }));
     if (notes.length === 0) continue;
     const { start, end, lines, context } = meta.anchor;
     out.push({
@@ -323,25 +356,31 @@ let restored: Promise<void> = Promise.resolve();
 /** Set when a damaged state file could not be copied: saving would destroy it. */
 let saveBlocked = false;
 
-let saveChain = Promise.resolve();
-function save(): Promise<void> {
+let saveChain: Promise<unknown> = Promise.resolve();
+/** Resolves to whether the state was written. */
+function save(): Promise<boolean> {
   refreshStatus();
-  refreshHighlights();
-  saveChain = saveChain
+  refreshMarks();
+  const done = saveChain
     .then(() => restored)
     .then(async () => {
-      if (saveBlocked) return;
+      if (saveBlocked) return false;
       const dir = await ensureStateDir();
-      if (!dir) return;
+      if (!dir) return false;
       const data: ReviewFile = { version: 1, threads: snapshot() };
       // Write aside, then rename: a crash midway cannot leave a truncated state file.
       const file = path.join(dir, 'review.json');
       const temp = `${file}.${process.pid}.tmp`;
       await fs.writeFile(temp, JSON.stringify(data, null, 2));
       await fs.rename(temp, file);
+      return true;
     })
-    .catch((e) => output.appendLine(`save failed: ${e}`));
-  return saveChain;
+    .catch((e) => {
+      output.appendLine(`save failed: ${e}`);
+      return false;
+    });
+  saveChain = done;
+  return done;
 }
 
 /** Copy a state file we cannot fully read, before the next save replaces it. */
@@ -388,23 +427,175 @@ async function restore() {
     labelThread(thread, meta);
     threads.set(thread, meta);
     if (lines) findAgain(thread, meta, lines);
-    thread.comments = t.notes.map((n) => new Note(n.body, vscode.CommentMode.Preview, { name: n.author }, thread));
+    thread.comments = t.notes.map((n) => new Note(n.body, vscode.CommentMode.Preview, { name: n.author }, thread, n.agent === true));
     setResolved(thread, t.resolved);
   }
   refreshStatus();
-  refreshHighlights();
+  refreshMarks();
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+/** Goes in the next request: not resolved, and not waiting for the reviewer. */
+function isPending(t: StoredThread): boolean {
+  return !t.resolved && !isAnswered(t);
 }
 
 function refreshStatus() {
-  const open = snapshot().filter((t) => !t.resolved).length;
+  const all = snapshot();
+  const open = all.filter(isPending).length;
+  const answered = all.filter((t) => !t.resolved && isAnswered(t)).length;
   vscode.commands.executeCommand('setContext', 'agentReview.hasComments', open > 0);
-  if (open === 0) {
+  if (open + answered === 0) {
     statusItem.hide();
     return;
   }
-  statusItem.text = `$(comment-discussion) ${open}`;
-  statusItem.tooltip = `Agent Review: ${open} open thread${open === 1 ? '' : 's'}. Click to submit.`;
+  statusItem.text = `$(comment-discussion) ${open}${answered ? ` $(reply) ${answered}` : ''}`;
+  statusItem.tooltip =
+    `Agent Review: ${plural(open, 'thread')} to submit` +
+    (answered ? `, ${answered} answered by the agent` : '') +
+    `. Click to ${open ? 'submit' : 'see the answers'}.`;
+  statusItem.command = open ? 'agentReview.submit' : 'agentReview.nextReply';
   statusItem.show();
+}
+
+// ---------- agent replies ----------
+
+/** A reply still being written keeps changing: read it once it has been still this long. */
+const REPLY_SETTLED_MS = 300;
+
+let replyTimer: NodeJS.Timeout | undefined;
+let replyChain: Promise<unknown> = Promise.resolve();
+
+function checkReplies() {
+  clearTimeout(replyTimer);
+  replyTimer = setTimeout(() => {
+    replyChain = replyChain.then(readReplies).catch((e) => output.appendLine(`reading replies failed: ${e}`));
+  }, REPLY_SETTLED_MS);
+}
+
+/** Move the agent's reply files into their threads. */
+async function readReplies() {
+  await restored;
+  const state = stateDir();
+  if (!state) return;
+  const dir = path.join(state, REPLIES_DIR);
+  const names = (await fs.readdir(dir).catch(() => [] as string[])).filter((n) => n.endsWith('.md')).sort();
+  const answered: vscode.CommentThread[] = [];
+  const read: { file: string; mtimeMs: number }[] = [];
+  for (const name of names) {
+    const file = path.join(dir, name);
+    const thread = [...threads].find(([, m]) => `${m.id}.md` === name)?.[0];
+    if (!thread) {
+      output.appendLine(`${file}: no such thread, left in place`);
+      continue;
+    }
+    try {
+      // lstat: a link could point at any file on the machine.
+      const { mtimeMs, ...stat } = await fs.lstat(file).then((s) => ({ mtimeMs: s.mtimeMs, isFile: s.isFile() }));
+      if (!stat.isFile) continue;
+      const age = Date.now() - mtimeMs;
+      if (age >= 0 && age < REPLY_SETTLED_MS) {
+        checkReplies();
+        continue;
+      }
+      const body = (await fs.readFile(file, 'utf8')).trim();
+      if (body === '' || !threads.has(thread)) continue;
+      read.push({ file, mtimeMs });
+      // Already there if a previous run stopped between saving and deleting the file.
+      const last = thread.comments[thread.comments.length - 1] as Note | undefined;
+      if (last?.agent && last.raw === body) continue;
+      const name = config().get<string>('agentName') || 'Agent';
+      thread.comments = [...thread.comments, new Note(body, vscode.CommentMode.Preview, { name }, thread, true)];
+      setResolved(thread, false);
+      answered.push(thread);
+    } catch (e) {
+      output.appendLine(`${file}: ${e}`);
+    }
+  }
+  if (read.length === 0) return;
+  // Delete the files only once their text is safe in review.json.
+  if (!(await save())) return;
+  for (const { file, mtimeMs } of read) {
+    try {
+      if ((await fs.lstat(file)).mtimeMs === mtimeMs) await fs.unlink(file);
+      else checkReplies(); // Written again since: that is another reply.
+    } catch (e) {
+      output.appendLine(`${file}: ${e}`);
+    }
+  }
+  if (answered.length > 0) announce(answered);
+}
+
+function announce(answered: vscode.CommentThread[]) {
+  vscode.window
+    .showInformationMessage(`The agent answered ${plural(answered.length, 'comment')}.`, 'Show')
+    .then((choice) => choice && nextReply());
+}
+
+let shown: vscode.CommentThread | undefined;
+
+/** Go to the next thread the agent answered, in file order, and open it. */
+async function nextReply(): Promise<vscode.CommentThread | undefined> {
+  await restored;
+  const open = new Set(snapshot().filter((t) => !t.resolved && isAnswered(t)).map((t) => t.id));
+  const list = [...threads]
+    .filter(([, m]) => open.has(m.id))
+    .sort(([a, m], [b, n]) => a.uri.toString().localeCompare(b.uri.toString()) || m.anchor.start - n.anchor.start)
+    .map(([t]) => t);
+  if (list.length === 0) {
+    vscode.window.showInformationMessage('Agent Review: no answers waiting for you.');
+    return undefined;
+  }
+  shown = list[(shown ? list.indexOf(shown) + 1 : 0) % list.length];
+  shown.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+  try {
+    const at = rangeOf(shown).start;
+    await vscode.window.showTextDocument(shown.uri, { selection: new vscode.Range(at, at) });
+  } catch {
+    // Deleted file or closed untitled editor: the Comments panel still lists the thread.
+    await vscode.commands.executeCommand('workbench.action.focusCommentsPanel');
+  }
+  return shown;
+}
+
+/** Path of a thread's reply file as written in the request. */
+function replyFile(id: string): string {
+  const name = `${STATE_DIR}/${REPLIES_DIR}/${id}.md`;
+  return vscode.workspace.workspaceFolders ? name : path.join(root() ?? '', name);
+}
+
+function watchInWorkspace(dir: string): vscode.Disposable[] {
+  const pattern = new vscode.RelativePattern(vscode.Uri.file(dir), '*.md');
+  const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, false, true);
+  return [watcher, watcher.onDidCreate(checkReplies), watcher.onDidChange(checkReplies)];
+}
+
+/** VS Code's watcher misses a folder outside the workspace that does not exist yet.
+ * This one is in the extension's own storage, so create it and watch it directly. */
+function watchInStorage(dir: string): vscode.Disposable[] {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const watcher = watch(dir, checkReplies);
+    watcher.on('error', (e) => output.appendLine(`watching ${dir} failed: ${e}`));
+    return [{ dispose: () => watcher.close() }];
+  } catch (e) {
+    output.appendLine(`watching ${dir} failed: ${e}`);
+    return [];
+  }
+}
+
+function watchReplies(): vscode.Disposable[] {
+  const dir = stateDir();
+  if (!dir) return [];
+  return [
+    ...(vscode.workspace.workspaceFolders ? watchInWorkspace(path.join(dir, REPLIES_DIR)) : watchInStorage(path.join(dir, REPLIES_DIR))),
+    // In case the watcher missed something (network drives, folder created late).
+    vscode.window.onDidChangeWindowState((s) => s.focused && checkReplies()),
+    { dispose: () => clearTimeout(replyTimer) },
+  ];
 }
 
 // ---------- review request ----------
@@ -416,7 +607,7 @@ async function collect(): Promise<{ items: RenderedThread[]; texts: FullText[] }
   const contextLines = Math.max(0, config().get<number>('contextLines') ?? 0);
   const items: RenderedThread[] = [];
   const texts = new Map<string, FullText>();
-  for (const t of snapshot().filter((t) => !t.resolved)) {
+  for (const t of snapshot().filter(isPending)) {
     const uri = uriOf(t);
     let lines: string[] = [];
     let language = '';
@@ -430,7 +621,7 @@ async function collect(): Promise<{ items: RenderedThread[]; texts: FullText[] }
     if (uri.scheme === 'untitled' && lines.length > 0) texts.set(t.file, { name: t.file, language, text: lines.join('\n') });
     const place = relocate(lines, { start: t.start, end: t.end, lines: t.anchor?.lines ?? t.snippet, context: t.anchor?.context });
     if (!place) {
-      items.push({ thread: t, start: t.start, end: t.end, found: false, quote: { firstLine: t.start, lines: t.snippet }, language, unsaved, gitRef: ref });
+      items.push({ thread: t, start: t.start, end: t.end, found: false, quote: { firstLine: t.start, lines: t.snippet }, language, unsaved, gitRef: ref, replyFile: replyFile(t.id) });
       continue;
     }
     const { start, end, uncertain } = place;
@@ -446,6 +637,7 @@ async function collect(): Promise<{ items: RenderedThread[]; texts: FullText[] }
       uncertain,
       unsaved,
       gitRef: ref,
+      replyFile: replyFile(t.id),
       selection: t.selection && findSelection(lines.slice(start, end + 1), t.selection),
     });
   }
@@ -507,12 +699,173 @@ function sendTo(command: string, file: string, md: string): Promise<void> {
   });
 }
 
+// ---------- handing the request to an agent ----------
+
+/** Somewhere the review can go. `key` identifies the choice, to offer it first next time. */
+interface Target extends vscode.QuickPickItem {
+  key: string;
+  /** Returns false if it could not be handed over. */
+  send(file: string): Promise<boolean>;
+}
+
+function agents(): Agent[] {
+  const list = config().get<unknown>('agents');
+  if (!Array.isArray(list)) return [];
+  return list.filter((a) => typeof a?.name === 'string' && typeof a?.command === 'string' && a.command.trim() !== '');
+}
+
+/** The request's path from the workspace root, where new agents start, and in full. */
+function pathsOf(file: string): { relative: string[]; full: string[] } {
+  const relative = vscode.workspace.workspaceFolders ? [`${STATE_DIR}/${path.basename(file)}`] : [];
+  return { relative: [...relative, file], full: [file, ...relative] };
+}
+
+async function onPath(name: string): Promise<boolean> {
+  if (path.isAbsolute(name)) return fs.access(name, constants.X_OK).then(() => true, () => false);
+  const endings = process.platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    for (const ending of endings) {
+      if (await fs.access(path.join(dir, name + ending), constants.X_OK).then(() => true, () => false)) return true;
+    }
+  }
+  return false;
+}
+
+async function agentInTerminal(terminal: vscode.Terminal): Promise<Agent | undefined> {
+  const pid = await terminal.processId;
+  if (!pid || terminal.exitStatus || process.platform === 'win32') return undefined;
+  try {
+    const { stdout } = await run('ps', ['-axo', 'pid=,ppid=,stat=,args='], { maxBuffer: 16 * 1024 * 1024 });
+    return agentIn(pid, parsePs(stdout), agents());
+  } catch (e) {
+    output.appendLine(`ps failed: ${e}`);
+    return undefined;
+  }
+}
+
+async function typeInto(terminal: vscode.Terminal, agent: Agent, file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).full);
+  // The agent may have quit since the list was shown: its shell must not get the text.
+  if (!prompt || (await agentInTerminal(terminal))?.name !== agent.name) return false;
+  terminal.show();
+  terminal.sendText(prompt, false);
+  // Text and Enter in one go can be taken for a paste, which is not submitted.
+  await new Promise((r) => setTimeout(r, 300));
+  terminal.sendText('', true);
+  return true;
+}
+
+async function startAgent(agent: Agent, file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).relative);
+  if (!prompt) return false;
+  const terminal = vscode.window.createTerminal({ name: agent.name, cwd: root() });
+  terminal.show();
+  terminal.sendText(`${agent.command.trim()} "${prompt}"`);
+  return true;
+}
+
+const CLAUDE_EXTENSION = 'anthropic.claude-code';
+
+/** The Claude Code extension opens links with a prompt filled in, for the user to send. */
+async function openClaudePanel(file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).relative);
+  if (!prompt) return false;
+  const link = vscode.Uri.from({
+    scheme: vscode.env.uriScheme, authority: CLAUDE_EXTENSION, path: '/open', query: `prompt=${encodeURIComponent(prompt)}`,
+  });
+  // asExternalUri makes the link come back to this window.
+  return vscode.env.openExternal(await vscode.env.asExternalUri(link));
+}
+
+const CODEX_EXTENSION = 'openai.chatgpt';
+const CODEX_ATTACH = 'chatgpt.addFileToThread';
+
+/** The Codex extension has no way to fill in a prompt, but it can attach a file. */
+async function attachToCodex(file: string): Promise<boolean> {
+  await vscode.extensions.getExtension(CODEX_EXTENSION)?.activate();
+  await vscode.commands.executeCommand(CODEX_ATTACH, vscode.Uri.file(file));
+  return true;
+}
+
+async function targets(): Promise<Target[]> {
+  const list: Target[] = [];
+  for (const terminal of vscode.window.terminals) {
+    const agent = await agentInTerminal(terminal);
+    if (!agent) continue;
+    list.push({
+      key: `running:${agent.name}`,
+      label: `$(terminal) ${agent.name}, running in terminal “${terminal.name}”`,
+      detail: 'Sent at once. Its prompt must be empty and waiting for input.',
+      send: (file) => typeInto(terminal, agent, file),
+    });
+  }
+  if (vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
+    list.push({
+      key: 'panel:claude',
+      label: '$(comment-discussion) Claude Code panel',
+      detail: 'Opens a new conversation with the prompt filled in: press Enter there to send it.',
+      send: openClaudePanel,
+    });
+  }
+  const codex = vscode.extensions.getExtension(CODEX_EXTENSION);
+  if (codex?.packageJSON?.contributes?.commands?.some((c: any) => c?.command === CODEX_ATTACH)) {
+    list.push({
+      key: 'panel:codex',
+      label: '$(comment-discussion) Codex panel',
+      detail: 'Attaches the review to the current Codex chat: type a message such as “Address this review”, then press Enter.',
+      send: attachToCodex,
+    });
+  }
+  for (const agent of agents()) {
+    if (!(await onPath(agent.command.trim().split(/\s+/)[0]))) continue;
+    list.push({
+      key: `new:${agent.name}`,
+      label: `$(add) ${agent.name}, in a new terminal`,
+      detail: `Runs \`${agent.command.trim()}\` in the workspace.`,
+      send: (file) => startAgent(agent, file),
+    });
+  }
+  const last = memory.get<string>('lastTarget');
+  return [...list.filter((t) => t.key === last), ...list.filter((t) => t.key !== last)];
+}
+
+/** Hand the request over. Returns what to tell the user about it, or '' if it was not sent. */
+async function handOver(file: string, to?: string): Promise<string> {
+  const list = await targets();
+  let target = list.find((t) => t.key === to);
+  if (to === undefined) {
+    if (list.length === 0) return '';
+    const copy: Target = { key: 'copy', label: '$(clippy) Nobody: I will paste it myself', send: async () => false };
+    target = await vscode.window.showQuickPick([...list, copy], {
+      title: 'Submit review',
+      placeHolder: 'Send it to… (it is already saved and copied)',
+      ignoreFocusOut: true,
+    });
+    if (!target || target === copy) return '';
+    await memory.update('lastTarget', target.key);
+  }
+  const name = target?.label.replace(/^\$\([\w-]+\) /, '') ?? to;
+  try {
+    if (target && (await target.send(file))) {
+      if (target.key === 'panel:claude') return ', and opened in the Claude Code panel';
+      if (target.key === 'panel:codex') return ', and attached to the Codex chat';
+      return `, and sent to ${name}`;
+    }
+  } catch (e) {
+    output.appendLine(`sending to ${name} failed: ${e}`);
+  }
+  vscode.window.showWarningMessage(`Agent Review: could not send to ${name}. The request is on the clipboard: paste it there.`);
+  return '';
+}
+
 type After = 'resolve' | 'delete';
 
 interface SubmitArgs {
   verdict: string;
   summary?: string;
   after?: After;
+  /** Key of a Target. Without it, a scripted submit sends to nobody but `sendCommand`. */
+  to?: string;
 }
 
 /**
@@ -536,6 +889,7 @@ async function submit(args?: unknown): Promise<string | undefined> {
     vscode.window.showErrorMessage('Agent Review: open a folder first.');
     return undefined;
   }
+  await fs.mkdir(path.join(dir, REPLIES_DIR), { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
   const file = path.join(dir, `review-${stamp}.md`);
   await fs.writeFile(file, built.md);
@@ -547,19 +901,24 @@ async function submit(args?: unknown): Promise<string | undefined> {
   if (command) {
     try {
       await sendTo(command, file, built.md);
-      sent = ' and sent';
+      sent = ', and sent';
     } catch (e) {
       output.show(true);
       vscode.window.showErrorMessage(`Agent Review: send command failed (${e}). The request is still saved and on the clipboard.`);
     }
+  } else if (!given || given.to !== undefined) {
+    sent = await handOver(file, given?.to);
   }
 
   if (given) {
     if (given.after) await afterSubmit(given.after, built.sent);
     return file;
   }
+  // Say what was left out, so that nobody waits for an answer to it.
+  const answered = snapshot().filter((t) => !t.resolved && isAnswered(t)).length;
+  const left = answered ? ` ${plural(answered, 'thread')} already answered by the agent left out.` : '';
   const choice = await vscode.window.showInformationMessage(
-    `Review with ${built.sent.length} comment${built.sent.length === 1 ? '' : 's'} saved${sent} and copied to the clipboard.`,
+    `Review with ${plural(built.sent.length, 'comment')} saved and copied to the clipboard${sent}.${left}`,
     'Open',
     'Resolve submitted',
     'Delete submitted',
@@ -610,7 +969,7 @@ async function readyToSubmit(): Promise<boolean> {
     );
     if (!ok) return false;
   }
-  const open = snapshot().filter((t) => !t.resolved);
+  const open = snapshot().filter(isPending);
   if (open.length === 0) {
     noComments();
     return false;
@@ -638,6 +997,16 @@ async function readyToSubmit(): Promise<boolean> {
 }
 
 function noComments() {
+  const answered = snapshot().filter((t) => !t.resolved && isAnswered(t)).length;
+  if (answered > 0) {
+    vscode.window
+      .showInformationMessage(
+        `Agent Review: nothing to send. ${plural(answered, 'thread')} answered by the agent: reply to send it again, or resolve it.`,
+        'Show answers',
+      )
+      .then((choice) => choice && nextReply());
+    return;
+  }
   vscode.window.showInformationMessage('Agent Review: no open comments. Hover a line number and click + to add one.');
 }
 
@@ -730,6 +1099,7 @@ function updateNote(note: Note, fn: (n: Note) => void) {
 
 export function activate(context: vscode.ExtensionContext) {
   fallbackRoot = context.globalStorageUri.fsPath;
+  memory = context.globalState;
   output = vscode.window.createOutputChannel('Agent Review');
   controller = vscode.comments.createCommentController(CONTROLLER, 'Agent Review');
   controller.options = {
@@ -748,8 +1118,18 @@ export function activate(context: vscode.ExtensionContext) {
     rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
   });
 
+  const bar = (state: State) =>
+    vscode.window.createTextEditorDecorationType({
+      isWholeLine: true,
+      borderStyle: 'solid',
+      borderWidth: '0 0 0 3px',
+      borderColor: new vscode.ThemeColor(`agentReview.${state}`),
+      overviewRulerColor: new vscode.ThemeColor(`agentReview.${state}`),
+      overviewRulerLane: vscode.OverviewRulerLane.Right,
+    });
+  stateBars = { open: bar('open'), answered: bar('answered'), resolved: bar('resolved') };
+
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-  statusItem.command = 'agentReview.submit';
 
   const cmd = (id: string, fn: (...args: any[]) => unknown) =>
     context.subscriptions.push(vscode.commands.registerCommand(id, fn));
@@ -807,6 +1187,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   cmd('agentReview.submit', submit);
   cmd('agentReview.preview', preview);
+  cmd('agentReview.nextReply', nextReply);
   cmd('agentReview.discardAll', async (force?: unknown) => {
     // `force === true` (scripts, tests) skips the confirmation.
     if (force !== true) {
@@ -822,7 +1203,9 @@ export function activate(context: vscode.ExtensionContext) {
     statusItem,
     output,
     highlight,
-    vscode.window.onDidChangeVisibleTextEditors(refreshHighlights),
+    ...Object.values(stateBars),
+    ...watchReplies(),
+    vscode.window.onDidChangeVisibleTextEditors(refreshMarks),
     vscode.workspace.onDidChangeTextDocument(onEdit),
     vscode.workspace.onDidOpenTextDocument(onOpen),
     vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -831,6 +1214,7 @@ export function activate(context: vscode.ExtensionContext) {
     }),
   );
   restored = restore().catch((e) => output.appendLine(`restore failed: ${e}`));
+  checkReplies();
 }
 
 export function deactivate() {}

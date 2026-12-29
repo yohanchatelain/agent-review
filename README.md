@@ -19,7 +19,7 @@ sent to GitHub.
   verdict and overall instructions, then:
   - writes `.agent-review/review-<time>.md` and `.agent-review/latest.md`,
   - copies the request to the clipboard,
-  - runs `agentReview.sendCommand` if set.
+  - offers to send it to an agent (see below), or runs `agentReview.sendCommand` if set.
 - **Agent Review: Preview review request** shows the request without submitting.
 
 Open threads are saved in `.agent-review/review.json` and restored on reload. That folder
@@ -34,10 +34,55 @@ Each open thread becomes a numbered section with `path:line`, the quoted code wi
 columns (`path:line:first-last`) and quotes that text. Resolved threads are left out.
 The instructions at the top come from `agentReview.preamble`.
 
+## Colours
+
+A thread's title and the bar beside its lines show where it stands: 🟡 open (goes in the next
+request), 🔵 answered by the agent (your turn), 🟢 resolved. A thread is marked *outdated* when its
+text was removed or rewritten; it may then sit next to unrelated text.
+
+The bar colours are `agentReview.open`, `agentReview.answered` and `agentReview.resolved`. The icons
+in the Comments panel belong to VS Code, which only tells resolved from unresolved. If your theme
+makes them hard to see, set them in `settings.json`:
+
+```json
+"workbench.colorCustomizations": {
+  "commentsView.unresolvedIcon": "#d29922",
+  "commentsView.resolvedIcon": "#3fb950",
+  "editorCommentsWidget.unresolvedBorder": "#d29922",
+  "editorCommentsWidget.resolvedBorder": "#3fb950",
+  "editorGutter.commentUnresolvedGlyphForeground": "#d29922",
+  "editorGutter.commentGlyphForeground": "#3fb950"
+}
+```
+
+## The agent's answers
+
+The request names a reply file for each comment, `.agent-review/replies/<id>.md`. When the agent
+writes there, its text appears in the thread (a resolved thread reopens) and the file is removed.
+The status bar shows how many answers are waiting; **Agent Review: Go to next agent reply** walks
+through them.
+
+Then reply to send the thread again, with the whole conversation, or resolve it. Answered threads
+you did not reply to are left out of the next request. An answer to a thread you deleted cannot be
+shown: its file stays in the folder.
+
 ## Sending to an agent
 
-Leave `agentReview.sendCommand` empty and paste the request, or point an agent at
-`.agent-review/latest.md`. To send it automatically, set a shell command. It runs from the
+Submit lists the agents it can reach, the last one used first:
+
+- **Running in a VS Code terminal:** the agent is told where the request is, at once. Its prompt must
+  be empty and waiting: anything typed while it shows a question would answer that question. Not
+  available on Windows.
+- **In a new terminal:** starts Claude Code or Codex in the workspace, if installed. Add others, or
+  options, with `agentReview.agents`, for example `{ "name": "Claude Code", "command": "claude --permission-mode plan" }`.
+- **Claude Code panel**, if that extension is installed: the prompt is filled in, press Enter there.
+- **Codex panel**, if that extension is installed: the review is attached to the current chat. Codex
+  does not let other extensions fill in the prompt, so type a short message and press Enter.
+
+VS Code cannot reach agents in terminals outside it: paste the request there, or point the agent at
+`.agent-review/latest.md`.
+
+To always send reviews the same way, without the list, set `agentReview.sendCommand` to a shell command. It runs from the
 workspace root with the request on stdin and its path in `$AGENT_REVIEW_FILE`. Examples:
 
 ```sh
@@ -55,7 +100,9 @@ If the command fails, the request is still saved and on the clipboard, and its o
 | Setting | Default | |
 | --- | --- | --- |
 | `agentReview.reviewerName` | `Reviewer` | Name shown on your comments. |
+| `agentReview.agentName` | `Agent` | Name shown on the agent's replies. |
 | `agentReview.preamble` | instructions to address each numbered comment | Text at the top of every request. |
+| `agentReview.agents` | Claude Code, Codex | Terminal agents offered on submit. |
 | `agentReview.sendCommand` | empty | Shell command run on submit (see above). |
 | `agentReview.contextLines` | `0` | Lines of surrounding code quoted before and after each comment. |
 
