@@ -214,12 +214,12 @@
         {
           "command": "agentReview.commentSelection",
           "group": "agentReview@1",
-          "when": "resourceScheme == file"
+          "when": "resourceScheme =~ /^(file|vscode-remote|untitled|git)$/"
         },
         {
           "command": "agentReview.suggestSelection",
           "group": "agentReview@2",
-          "when": "resourceScheme == file"
+          "when": "resourceScheme =~ /^(file|vscode-remote|untitled|git)$/"
         }
       ],
       "scm/title": [
@@ -234,12 +234,12 @@
       {
         "command": "agentReview.commentSelection",
         "key": "ctrl+alt+m",
-        "when": "editorTextFocus && resourceScheme == file"
+        "when": "editorTextFocus && resourceScheme =~ /^(file|vscode-remote|untitled|git)$/"
       },
       {
         "command": "agentReview.suggestSelection",
         "key": "ctrl+alt+s",
-        "when": "editorTextFocus && resourceScheme == file"
+        "when": "editorTextFocus && resourceScheme =~ /^(file|vscode-remote|untitled|git)$/"
       }
     ],
     "configuration": {

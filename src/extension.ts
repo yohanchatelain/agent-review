@@ -3,10 +3,11 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { Anchor, capture, relocate, shift } from './anchor';
+import { Anchor, Selection, capture, findSelection, relocate, select, shift, shiftSelection } from './anchor';
 import {
   ReviewFile,
   RenderedThread,
+  RenderOptions,
   StoredThread,
   isStoredThread,
   renderReview,
@@ -51,6 +52,11 @@ interface ThreadMeta {
   anchor: Anchor;
   /** The lines could not be found after the last change; `anchor` is where they were. */
   lost?: boolean;
+  /** For a comment on part of the lines: the text when the thread was created... */
+  selected?: string;
+  /** ...and where it is now, or where it was if `selectionLost`. */
+  selection?: Selection;
+  selectionLost?: boolean;
 }
 
 const sameLines = (a: string[], b: string[]) => a.length === b.length && a.every((l, i) => l === b[i]);
@@ -59,6 +65,7 @@ const threads = new Map<vscode.CommentThread, ThreadMeta>();
 let controller: vscode.CommentController;
 let statusItem: vscode.StatusBarItem;
 let output: vscode.OutputChannel;
+let highlight: vscode.TextEditorDecorationType;
 
 // ---------- helpers ----------
 
@@ -84,16 +91,36 @@ function root(): string | undefined {
  * folder would be lost when the path is read back.)
  */
 function storedPath(uri: vscode.Uri): string {
+  if (uri.scheme === 'untitled') return uri.path;
   const first = vscode.workspace.workspaceFolders?.[0];
-  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  // A git version is named after its file.
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(uri.fsPath));
   if (first && folder && folder.uri.toString() === first.uri.toString()) {
     return path.relative(first.uri.fsPath, uri.fsPath).split(path.sep).join('/');
   }
   return uri.fsPath;
 }
 
-function uriOf(file: string): vscode.Uri {
+function uriOf({ file, uri }: StoredThread): vscode.Uri {
+  if (uri) return vscode.Uri.parse(uri);
   return vscode.Uri.file(path.isAbsolute(file) ? file : path.join(root() ?? '', file));
+}
+
+/** Files, untitled editors, and the versions the Git extension shows in diffs.
+ * Keep in step with the `when` clauses in package.json. */
+function canComment(uri: vscode.Uri): boolean {
+  return ['file', 'untitled', 'git'].includes(uri.scheme);
+}
+
+/** The version a `git:` document shows; see toGitUri in VS Code's Git extension. */
+function gitRef(uri: vscode.Uri): string | undefined {
+  if (uri.scheme !== 'git') return undefined;
+  try {
+    const { ref } = JSON.parse(uri.query);
+    return typeof ref === 'string' ? ref : '';
+  } catch {
+    return '';
+  }
 }
 
 function rangeOf(thread: vscode.CommentThread): vscode.Range {
@@ -117,11 +144,16 @@ function docLines(doc: vscode.TextDocument): string[] {
 }
 
 async function linesOf(uri: vscode.Uri): Promise<{ lines: string[]; language: string; unsaved: boolean }> {
-  const doc = await vscode.workspace.openTextDocument(uri);
+  // Opening an untitled document that is gone would create an empty one.
+  const doc =
+    uri.scheme === 'untitled'
+      ? vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString())
+      : await vscode.workspace.openTextDocument(uri);
+  if (!doc) throw new Error(`${uri} is closed`);
   // VS Code keeps a deleted file's text in memory: only trust it if the file is on
   // disk or has unsaved edits.
   if (uri.scheme === 'file' && !doc.isDirty) await vscode.workspace.fs.stat(uri);
-  return { lines: docLines(doc), language: doc.languageId, unsaved: doc.isDirty };
+  return { lines: docLines(doc), language: doc.languageId, unsaved: doc.isDirty && !doc.isUntitled };
 }
 
 function newId(): string {
@@ -156,9 +188,17 @@ function newThread(uri: vscode.Uri, range: vscode.Range, expanded: boolean): vsc
   return thread;
 }
 
+/** Say which part of the lines the thread is about. */
+function labelThread(thread: vscode.CommentThread, meta: ThreadMeta) {
+  if (meta.selected === undefined) return;
+  const text = meta.selected.replace(/\s+/g, ' ').trim();
+  thread.label = `Agent Review: “${text.length > 60 ? `${text.slice(0, 59)}…` : text}”`;
+}
+
 function removeThread(thread: vscode.CommentThread) {
   threads.delete(thread);
   thread.dispose();
+  refreshHighlights();
 }
 
 // ---------- following the code ----------
@@ -168,9 +208,20 @@ function threadsIn(doc: vscode.TextDocument): [vscode.CommentThread, ThreadMeta]
   return [...threads].filter(([thread]) => thread.uri.toString() === uri);
 }
 
-function moveTo(thread: vscode.CommentThread, meta: ThreadMeta, lines: string[], start: number, end: number) {
+function moveTo(
+  thread: vscode.CommentThread, meta: ThreadMeta, lines: string[], start: number, end: number, changes?: Parameters<typeof shift>[1],
+) {
+  const from = meta.anchor.start;
   meta.anchor = capture(lines, start, end);
   meta.lost = false;
+  if (meta.selection) {
+    const now = meta.anchor.lines;
+    const followed = changes && !meta.selectionLost ? shiftSelection(meta.selection, changes, from, start, now) : undefined;
+    const found = followed ?? findSelection(now, meta.selection);
+    // If it is gone, keep where it was: an undo may bring it back.
+    meta.selectionLost = !found;
+    if (found) meta.selection = found;
+  }
   const r = rangeOf(thread);
   if (r.start.line !== start || r.end.line !== end) thread.range = new vscode.Range(start, 0, end, 0);
 }
@@ -197,15 +248,29 @@ function onEdit(e: vscode.TextDocumentChangeEvent) {
   }));
   for (const [thread, meta] of affected) {
     const to = meta.lost ? undefined : shift(meta.anchor, changes);
-    if (to) moveTo(thread, meta, lines, to.start, to.end);
+    if (to) moveTo(thread, meta, lines, to.start, to.end, changes);
     else findAgain(thread, meta, lines);
   }
+  refreshHighlights();
 }
 
 /** The file may have changed on disk while it was closed. */
 function onOpen(doc: vscode.TextDocument) {
   const lines = docLines(doc);
   for (const [thread, meta] of threadsIn(doc)) findAgain(thread, meta, lines);
+  refreshHighlights();
+}
+
+/** Mark the exact text of comments on part of a line: VS Code only marks whole lines. */
+function refreshHighlights() {
+  for (const editor of vscode.window.visibleTextEditors) {
+    const ranges = threadsIn(editor.document)
+      .filter(([thread, m]) => !m.lost && !m.selectionLost && thread.comments.length > 0 && thread.contextValue !== 'resolved')
+      .flatMap(([, { anchor, selection: s }]) =>
+        s ? [new vscode.Range(anchor.start + s.startLine, s.startChar, anchor.start + s.endLine, s.endChar)] : [],
+      );
+    editor.setDecorations(highlight, ranges);
+  }
 }
 
 // ---------- persistence ----------
@@ -237,10 +302,13 @@ function snapshot(): StoredThread[] {
     out.push({
       id: meta.id,
       file: storedPath(thread.uri),
+      uri: thread.uri.scheme === 'file' ? undefined : thread.uri.toString(),
       start,
       end,
       snippet: meta.snippet,
       anchor: { lines, context },
+      selected: meta.selected,
+      selection: meta.selection,
       resolved: thread.contextValue === 'resolved',
       notes,
     });
@@ -258,6 +326,7 @@ let saveBlocked = false;
 let saveChain = Promise.resolve();
 function save(): Promise<void> {
   refreshStatus();
+  refreshHighlights();
   saveChain = saveChain
     .then(() => restored)
     .then(async () => {
@@ -306,7 +375,7 @@ async function restore() {
   const dir = stateDir();
   if (!dir) return;
   for (const t of await readState(path.join(dir, 'review.json'))) {
-    const uri = uriOf(t.file);
+    const uri = uriOf(t);
     const anchor: Anchor = { start: t.start, end: t.end, lines: t.anchor?.lines ?? t.snippet, context: t.anchor?.context };
     let lines: string[] | undefined;
     try {
@@ -315,13 +384,15 @@ async function restore() {
       // File gone: keep the thread at its old position so the comment is not lost.
     }
     const thread = newThread(uri, new vscode.Range(t.start, 0, t.end, 0), false);
-    const meta: ThreadMeta = { id: t.id, snippet: t.snippet, anchor, lost: true };
+    const meta: ThreadMeta = { id: t.id, snippet: t.snippet, anchor, lost: true, selected: t.selected, selection: t.selection };
+    labelThread(thread, meta);
     threads.set(thread, meta);
     if (lines) findAgain(thread, meta, lines);
     thread.comments = t.notes.map((n) => new Note(n.body, vscode.CommentMode.Preview, { name: n.author }, thread));
     setResolved(thread, t.resolved);
   }
   refreshStatus();
+  refreshHighlights();
 }
 
 function refreshStatus() {
@@ -338,12 +409,15 @@ function refreshStatus() {
 
 // ---------- review request ----------
 
-async function collect(): Promise<RenderedThread[]> {
+type FullText = NonNullable<RenderOptions['texts']>[number];
+
+async function collect(): Promise<{ items: RenderedThread[]; texts: FullText[] }> {
   await restored;
   const contextLines = Math.max(0, config().get<number>('contextLines') ?? 0);
   const items: RenderedThread[] = [];
+  const texts = new Map<string, FullText>();
   for (const t of snapshot().filter((t) => !t.resolved)) {
-    const uri = uriOf(t.file);
+    const uri = uriOf(t);
     let lines: string[] = [];
     let language = '';
     let unsaved = false;
@@ -352,9 +426,11 @@ async function collect(): Promise<RenderedThread[]> {
     } catch {
       // Deleted file: nothing will be found.
     }
+    const ref = gitRef(uri);
+    if (uri.scheme === 'untitled' && lines.length > 0) texts.set(t.file, { name: t.file, language, text: lines.join('\n') });
     const place = relocate(lines, { start: t.start, end: t.end, lines: t.anchor?.lines ?? t.snippet, context: t.anchor?.context });
     if (!place) {
-      items.push({ thread: t, start: t.start, end: t.end, found: false, quote: { firstLine: t.start, lines: t.snippet }, language, unsaved });
+      items.push({ thread: t, start: t.start, end: t.end, found: false, quote: { firstLine: t.start, lines: t.snippet }, language, unsaved, gitRef: ref });
       continue;
     }
     const { start, end, uncertain } = place;
@@ -369,10 +445,12 @@ async function collect(): Promise<RenderedThread[]> {
       changed: !sameLines(lines.slice(start, end + 1), t.snippet),
       uncertain,
       unsaved,
+      gitRef: ref,
+      selection: t.selection && findSelection(lines.slice(start, end + 1), t.selection),
     });
   }
   items.sort((a, b) => a.thread.file.localeCompare(b.thread.file) || a.start - b.start);
-  return items;
+  return { items, texts: [...texts.values()] };
 }
 
 async function gitInfo(cwd: string): Promise<string | undefined> {
@@ -387,7 +465,7 @@ async function gitInfo(cwd: string): Promise<string | undefined> {
 }
 
 async function build(verdict: string, summary: string): Promise<{ md: string; sent: StoredThread[] } | undefined> {
-  const items = await collect();
+  const { items, texts } = await collect();
   if (items.length === 0) {
     noComments();
     return undefined;
@@ -399,6 +477,7 @@ async function build(verdict: string, summary: string): Promise<{ md: string; se
     summary,
     workspace: r,
     git: r ? await gitInfo(r) : undefined,
+    texts,
   });
   return { md, sent: items.map((i) => i.thread) };
 }
@@ -536,8 +615,9 @@ async function readyToSubmit(): Promise<boolean> {
     noComments();
     return false;
   }
-  const files = new Set(open.map((t) => uriOf(t.file).toString()));
-  const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && files.has(d.uri.toString()));
+  // Untitled editors need no saving: their whole text goes in the request.
+  const files = new Set(open.map((t) => uriOf(t).toString()));
+  const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && !d.isUntitled && files.has(d.uri.toString()));
   if (dirty.length > 0) {
     const choice = await vscode.window.showWarningMessage(
       `${dirty.length} commented file${dirty.length === 1 ? ' has' : 's have'} unsaved changes.`,
@@ -586,7 +666,10 @@ async function addNote(reply: vscode.CommentReply, suggestion: boolean) {
   const thread = reply.thread;
   const meta = await ensureMeta(thread);
   // The code may have been edited between opening the box and writing the first comment.
-  if (thread.comments.length === 0) meta.snippet = meta.anchor.lines;
+  if (thread.comments.length === 0) {
+    meta.snippet = meta.anchor.lines;
+    if (!meta.selectionLost) meta.selected = meta.selection?.text;
+  }
   if (suggestion) {
     const raw = (reply.text.trim() ? reply.text.trim() + '\n\n' : '') + suggestionBody(meta.snippet);
     thread.comments = [...thread.comments, new Note(raw, vscode.CommentMode.Editing, author(), thread)];
@@ -602,14 +685,35 @@ async function addNote(reply: vscode.CommentReply, suggestion: boolean) {
 async function onSelection(suggestion: boolean) {
   const editor = vscode.window.activeTextEditor;
   if (!editor) return;
+  if (!canComment(editor.document.uri)) {
+    vscode.window.showInformationMessage('Agent Review: comments work in files, untitled editors and Git diffs, not here.');
+    return;
+  }
   const sel = editor.selection;
   let endLine = sel.end.line;
-  if (sel.end.character === 0 && endLine > sel.start.line) endLine--;
+  let endChar = sel.end.character;
+  if (endChar === 0 && endLine > sel.start.line) {
+    endLine--;
+    endChar = editor.document.lineAt(endLine).text.length;
+  }
   const range = new vscode.Range(sel.start.line, 0, endLine, 0);
-  const thread = newThread(editor.document.uri, range, true);
   const anchor = capture(docLines(editor.document), sel.start.line, endLine);
   const snippet = anchor.lines;
-  threads.set(thread, { id: newId(), snippet, anchor });
+  const selection = select(snippet, sel.start.character, endChar);
+
+  // The same text again, and nothing written there yet: go back to that box.
+  const waiting = threadsIn(editor.document).find(
+    ([t, m]) => t.comments.length === 0 && m.anchor.start === anchor.start && m.anchor.end === anchor.end &&
+      m.selection?.startChar === selection?.startChar && m.selection?.text === selection?.text,
+  );
+  const thread = waiting?.[0] ?? newThread(editor.document.uri, range, true);
+  if (waiting) {
+    thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+  } else {
+    const meta: ThreadMeta = { id: newId(), snippet, anchor, selected: selection?.text, selection };
+    threads.set(thread, meta);
+    labelThread(thread, meta);
+  }
   if (suggestion) {
     thread.comments = [new Note(suggestionBody(snippet), vscode.CommentMode.Editing, author(), thread)];
   }
@@ -634,10 +738,15 @@ export function activate(context: vscode.ExtensionContext) {
   };
   controller.commentingRangeProvider = {
     provideCommentingRanges(doc) {
-      if (doc.uri.scheme !== 'file') return [];
+      if (!canComment(doc.uri)) return [];
       return [new vscode.Range(0, 0, Math.max(doc.lineCount - 1, 0), 0)];
     },
   };
+
+  highlight = vscode.window.createTextEditorDecorationType({
+    backgroundColor: new vscode.ThemeColor('editor.wordHighlightStrongBackground'),
+    rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
+  });
 
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusItem.command = 'agentReview.submit';
@@ -712,6 +821,8 @@ export function activate(context: vscode.ExtensionContext) {
     controller,
     statusItem,
     output,
+    highlight,
+    vscode.window.onDidChangeVisibleTextEditors(refreshHighlights),
     vscode.workspace.onDidChangeTextDocument(onEdit),
     vscode.workspace.onDidOpenTextDocument(onOpen),
     vscode.workspace.onDidSaveTextDocument((doc) => {

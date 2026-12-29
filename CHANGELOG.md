@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Comment on part of a line: the selected text is highlighted, named in the thread title, and quoted
+  in the request with its columns (`notes.md:12:18-44`).
+- Comment in untitled editors (the request includes their whole text) and on the old side of Git
+  diffs, deleted lines included.
+- The shortcuts and context menu entries are no longer limited to local files, which should make them
+  available in remote windows (SSH, WSL).
+
 - Comments follow their code through edits, including when the commented lines themselves change.
   The request then quotes the current code and the old version. Identical lines elsewhere in the
   file are no longer mistaken for the commented ones.

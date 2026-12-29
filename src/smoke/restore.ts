@@ -3,7 +3,7 @@
 // inserts two lines at the top of r.ts and deletes gone.ts; `restore-2` checks them.
 import * as vscode from 'vscode';
 import * as assert from 'assert';
-import { Case, commentOn, preview, root, runCases, stored, writeFile } from './harness';
+import { Case, commentOn, preview, root, runCases, select, stored, writeFile } from './harness';
 
 export const R_TS = 'a\nb\nc\nd\n';
 
@@ -16,8 +16,13 @@ export async function runFirst(): Promise<void> {
       await vscode.commands.executeCommand('agentReview.addComment', { thread: open, text: 'second note' });
       const done = await commentOn(r, 3, 3, 'resolved thread');
       await vscode.commands.executeCommand('agentReview.resolveThread', done);
+      const words = await writeFile('words.md', 'some words here\n');
+      const editor = await select(words, 0, 0);
+      editor.selection = new vscode.Selection(0, 5, 0, 10);
+      const part: vscode.CommentThread = await vscode.commands.executeCommand('agentReview.commentSelection');
+      await vscode.commands.executeCommand('agentReview.addComment', { thread: part, text: 'on a word' });
       await commentOn(gone, 0, 0, 'on a file that will be deleted');
-      assert.equal((await stored()).threads.length, 3);
+      assert.equal((await stored()).threads.length, 4);
     }],
   ]);
 }
@@ -28,15 +33,16 @@ export async function runSecond(): Promise<void> {
       // The first command activates the extension; the preview must wait for the
       // whole restore, not show what is restored so far.
       const md = (await preview())!;
-      assert.match(md, /- Comments: 2/, 'the resolved thread stays out of the request');
+      assert.match(md, /- Comments: 3/, 'the resolved thread stays out of the request');
       assert.match(md, /`r\.ts:4-5`/, 'moved down by the two inserted lines');
       assert.match(md, /\*\*Reviewer:\*\*\n\nopen thread[\s\S]*second note/);
+      assert.match(md, /`words\.md:1:6-10`/, 'the selection is restored');
       assert.match(md, /`gone\.ts:1`[\s\S]*no longer in the file[\s\S]*1 \| old/);
       assert.doesNotMatch(md, /resolved thread/);
     }],
     ['the resolved thread is still stored', async () => {
       const s = await stored();
-      assert.equal(s.threads.length, 3);
+      assert.equal(s.threads.length, 4);
       const done = s.threads.find((t: any) => t.notes[0].body === 'resolved thread');
       assert.equal(done.resolved, true);
     }],

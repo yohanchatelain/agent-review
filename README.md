@@ -7,12 +7,14 @@ sent to GitHub.
 ## Use
 
 - Hover a line number and click **+** (drag to cover several lines), or select code and press
-  `Ctrl+Alt+M`. A comment thread opens inline, as on github.com.
+  `Ctrl+Alt+M`. A comment thread opens inline, as on github.com. Select part of a line to comment on
+  exactly that text.
 - **Suggest change** (button in the thread, or `Ctrl+Alt+S` on a selection) opens a
   ```` ```suggestion ```` block holding the current code. Edit it and save; the thread then shows
   the change as a diff.
 - Threads can be replied to, edited, resolved, reopened and deleted. They also appear in the
-  built-in **Comments** panel. Works in the working-tree side of Git diff editors too.
+  built-in **Comments** panel. Works on both sides of Git diff editors, and in untitled
+  editors.
 - **Agent Review: Submit review** (status bar counter or Source Control title bar) asks for a
   verdict and overall instructions, then:
   - writes `.agent-review/review-<time>.md` and `.agent-review/latest.md`,
@@ -28,7 +30,8 @@ gone, the request says so. Replying to a resolved thread reopens it.
 ## The request
 
 Each open thread becomes a numbered section with `path:line`, the quoted code with line numbers
-(plus `agentReview.contextLines` of context), and the comments. Resolved threads are left out.
+(plus `agentReview.contextLines` of context), and the comments. A comment on part of a line gives its
+columns (`path:line:first-last`) and quotes that text. Resolved threads are left out.
 The instructions at the top come from `agentReview.preamble`.
 
 ## Sending to an agent
@@ -58,8 +61,11 @@ If the command fails, the request is still saved and on the clipboard, and its o
 
 ## Notes and limitations
 
-- Only files on disk (`file:` scheme) can be commented: not untitled editors, and not the old
-  side of a Git diff.
+- Comments work in files, untitled editors and Git diffs; not yet in notebooks, the output panel or
+  other read-only views.
+- Saving an untitled editor to a file does not move its comments there: submit first, or comment on
+  the saved file.
+- A suggestion always replaces whole lines, even when the comment is on part of one.
 - In a multi-root workspace, review state lives in the first folder. Files in other folders are
   recorded by absolute path.
 - With no folder open (a single file), review state goes to the extension's global storage
