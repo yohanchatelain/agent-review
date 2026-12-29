@@ -110,7 +110,7 @@ test('renderReview shows the old code when it changed, and warns about doubtful 
 
 test('isStoredThread accepts old and new state, and rejects damaged entries', () => {
   const t = plain(['n']);
-  assert.ok(isStoredThread(t), 'saved before 0.1.3');
+  assert.ok(isStoredThread(t), 'saved before 0.2.0');
   assert.ok(isStoredThread({ ...t, anchor: { lines: ['x'], context: { before: [], after: [''] } } }));
   for (const bad of [null, 'x', {}, { ...t, notes: undefined }, { ...t, start: -1 }, { ...t, end: 'x' }, { ...t, snippet: [1] },
     { ...t, notes: [{ author: 'Me' }] }, { ...t, anchor: null }, { ...t, anchor: { lines: ['x'], context: {} } }]) {

@@ -21,7 +21,7 @@ export interface StoredThread {
   end: number;
   /** The commented lines as they were when the thread was created. */
   snippet: string[];
-  /** What is needed to find the code again. Absent in state saved before 0.1.3. */
+  /** What is needed to find the code again. Absent in state saved before 0.2.0. */
   anchor?: Pick<Anchor, 'lines' | 'context'>;
   /** Set when the comment is about part of the lines: that text when the thread was created... */
   selected?: string;

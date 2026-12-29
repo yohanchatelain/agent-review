@@ -1,23 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Submit can hand the review to an agent directly: one already running in a VS Code terminal, a new
-  terminal (Claude Code or Codex, more with `agentReview.agents`), or the Claude Code or Codex panel.
+  terminal (Claude Code or Codex, more with `agentReview.agents`), or the Claude Code panel.
 - Threads show where they stand, in their title and with a coloured bar beside their lines: open
   (yellow), answered (blue) or resolved (green). Threads whose text was removed or rewritten say
   that they are outdated.
-
 - The agent can answer in the comment threads: the request names a reply file for each comment, and
   what the agent writes there shows up in the thread. **Go to next agent reply** walks through the
   answers. Answered threads are left out of the next request until you reply.
-
 - Comment on part of a line: the selected text is highlighted, named in the thread title, and quoted
   in the request with its columns (`notes.md:12:18-44`).
 - Comment in untitled editors (the request includes their whole text) and on the old side of Git
   diffs, deleted lines included.
 - The shortcuts and context menu entries are no longer limited to local files, which should make them
   available in remote windows (SSH, WSL).
+
+Fixes:
 
 - Comments follow their code through edits, including when the commented lines themselves change.
   The request then quotes the current code and the old version. Identical lines elsewhere in the
