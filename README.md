@@ -22,7 +22,8 @@ sent to GitHub.
 
 Open threads are saved in `.agent-review/review.json` and restored on reload. That folder
 contains its own `.gitignore`, so it never shows up in git. Comments follow their code when it
-moves. If the code is gone, the request says so and quotes the old version.
+moves or is edited. If it was edited, the request also quotes the version you commented on; if it is
+gone, the request says so. Replying to a resolved thread reopens it.
 
 ## The request
 
@@ -64,8 +65,9 @@ If the command fails, the request is still saved and on the clipboard, and its o
 - With no folder open (a single file), review state goes to the extension's global storage
   directory instead of `.agent-review`, and files are recorded by absolute path. State saved this
   way is not shared with a folder window: open the folder to see those comments there.
-- A comment re-anchors by finding its exact lines again. If they were edited, it keeps its old
-  position and the request quotes the old code with a warning.
+- While a file is open, comments follow each edit. If it changes while closed, a comment is found
+  again by its lines and the three lines on each side; when several places match equally well, the
+  request says so.
 
 ## Develop
 

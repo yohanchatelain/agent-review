@@ -3,11 +3,12 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { Anchor, capture, relocate, shift } from './anchor';
 import {
   ReviewFile,
   RenderedThread,
   StoredThread,
-  locate,
+  isStoredThread,
   renderReview,
   suggestionBody,
   suggestionDiff,
@@ -44,8 +45,15 @@ class Note implements vscode.Comment {
 
 interface ThreadMeta {
   id: string;
+  /** The lines as they were when the thread was created. */
   snippet: string[];
+  /** Where the lines are now. */
+  anchor: Anchor;
+  /** The lines could not be found after the last change; `anchor` is where they were. */
+  lost?: boolean;
 }
+
+const sameLines = (a: string[], b: string[]) => a.length === b.length && a.every((l, i) => l === b[i]);
 
 const threads = new Map<vscode.CommentThread, ThreadMeta>();
 let controller: vscode.CommentController;
@@ -104,12 +112,16 @@ function display(raw: string, thread: vscode.CommentThread): vscode.MarkdownStri
   return md;
 }
 
-async function linesOf(uri: vscode.Uri): Promise<{ lines: string[]; language: string }> {
+function docLines(doc: vscode.TextDocument): string[] {
+  return doc.getText().split(/\r?\n/);
+}
+
+async function linesOf(uri: vscode.Uri): Promise<{ lines: string[]; language: string; unsaved: boolean }> {
   const doc = await vscode.workspace.openTextDocument(uri);
   // VS Code keeps a deleted file's text in memory: only trust it if the file is on
   // disk or has unsaved edits.
   if (uri.scheme === 'file' && !doc.isDirty) await vscode.workspace.fs.stat(uri);
-  return { lines: doc.getText().split(/\r?\n/), language: doc.languageId };
+  return { lines: docLines(doc), language: doc.languageId, unsaved: doc.isDirty };
 }
 
 function newId(): string {
@@ -121,7 +133,8 @@ async function ensureMeta(thread: vscode.CommentThread): Promise<ThreadMeta> {
   if (!meta) {
     const r = rangeOf(thread);
     const { lines } = await linesOf(thread.uri);
-    meta = { id: newId(), snippet: lines.slice(r.start.line, r.end.line + 1) };
+    const anchor = capture(lines, r.start.line, r.end.line);
+    meta = { id: newId(), snippet: anchor.lines, anchor };
     threads.set(thread, meta);
   }
   return meta;
@@ -148,6 +161,53 @@ function removeThread(thread: vscode.CommentThread) {
   thread.dispose();
 }
 
+// ---------- following the code ----------
+
+function threadsIn(doc: vscode.TextDocument): [vscode.CommentThread, ThreadMeta][] {
+  const uri = doc.uri.toString();
+  return [...threads].filter(([thread]) => thread.uri.toString() === uri);
+}
+
+function moveTo(thread: vscode.CommentThread, meta: ThreadMeta, lines: string[], start: number, end: number) {
+  meta.anchor = capture(lines, start, end);
+  meta.lost = false;
+  const r = rangeOf(thread);
+  if (r.start.line !== start || r.end.line !== end) thread.range = new vscode.Range(start, 0, end, 0);
+}
+
+/** Search for the code again. If it is gone or ambiguous, the old anchor is kept, so
+ * that an undo brings it back and the request can say so. */
+function findAgain(thread: vscode.CommentThread, meta: ThreadMeta, lines: string[]) {
+  const place = relocate(lines, meta.anchor);
+  if (place && !place.uncertain) moveTo(thread, meta, lines, place.start, place.end);
+  else meta.lost = true;
+}
+
+function onEdit(e: vscode.TextDocumentChangeEvent) {
+  if (e.contentChanges.length === 0) return;
+  const affected = threadsIn(e.document);
+  if (affected.length === 0) return;
+  const lines = docLines(e.document);
+  const changes = e.contentChanges.map((c) => ({
+    startLine: c.range.start.line,
+    startChar: c.range.start.character,
+    endLine: c.range.end.line,
+    endChar: c.range.end.character,
+    text: c.text,
+  }));
+  for (const [thread, meta] of affected) {
+    const to = meta.lost ? undefined : shift(meta.anchor, changes);
+    if (to) moveTo(thread, meta, lines, to.start, to.end);
+    else findAgain(thread, meta, lines);
+  }
+}
+
+/** The file may have changed on disk while it was closed. */
+function onOpen(doc: vscode.TextDocument) {
+  const lines = docLines(doc);
+  for (const [thread, meta] of threadsIn(doc)) findAgain(thread, meta, lines);
+}
+
 // ---------- persistence ----------
 
 function stateDir(): string | undefined {
@@ -164,20 +224,23 @@ async function ensureStateDir(): Promise<string | undefined> {
   return dir;
 }
 
+/** Threads with their saved comments. Suggestions still being written are left out:
+ * VS Code does not tell us what was typed until they are saved. */
 function snapshot(): StoredThread[] {
   const out: StoredThread[] = [];
   for (const [thread, meta] of threads) {
     const notes = (thread.comments as Note[])
-      .filter((c) => c.raw.trim() !== '')
+      .filter((c) => !c.draft && c.raw.trim() !== '')
       .map((c) => ({ author: c.author.name, body: c.raw }));
     if (notes.length === 0) continue;
-    const r = rangeOf(thread);
+    const { start, end, lines, context } = meta.anchor;
     out.push({
       id: meta.id,
       file: storedPath(thread.uri),
-      start: r.start.line,
-      end: r.end.line,
+      start,
+      end,
       snippet: meta.snippet,
+      anchor: { lines, context },
       resolved: thread.contextValue === 'resolved',
       notes,
     });
@@ -189,43 +252,72 @@ function snapshot(): StoredThread[] {
  * would see only part of them, and a save would drop the rest from disk. */
 let restored: Promise<void> = Promise.resolve();
 
+/** Set when a damaged state file could not be copied: saving would destroy it. */
+let saveBlocked = false;
+
 let saveChain = Promise.resolve();
 function save(): Promise<void> {
   refreshStatus();
   saveChain = saveChain
     .then(() => restored)
     .then(async () => {
+      if (saveBlocked) return;
       const dir = await ensureStateDir();
       if (!dir) return;
       const data: ReviewFile = { version: 1, threads: snapshot() };
-      await fs.writeFile(path.join(dir, 'review.json'), JSON.stringify(data, null, 2));
+      // Write aside, then rename: a crash midway cannot leave a truncated state file.
+      const file = path.join(dir, 'review.json');
+      const temp = `${file}.${process.pid}.tmp`;
+      await fs.writeFile(temp, JSON.stringify(data, null, 2));
+      await fs.rename(temp, file);
     })
     .catch((e) => output.appendLine(`save failed: ${e}`));
   return saveChain;
 }
 
+/** Copy a state file we cannot fully read, before the next save replaces it. */
+async function keepDamaged(file: string, reason: string) {
+  const copy = path.join(path.dirname(file), `review-damaged-${Date.now()}.json`);
+  output.appendLine(`${file}: ${reason}`);
+  try {
+    await fs.copyFile(file, copy);
+    vscode.window.showWarningMessage(`Agent Review: some saved comments could not be read. The original file was kept as ${copy}.`);
+  } catch (e) {
+    saveBlocked = true;
+    output.appendLine(`could not copy it: ${e}`);
+    vscode.window.showErrorMessage(`Agent Review: saved comments in ${file} could not be read or copied. New comments will not be saved until you move that file and reload the window.`);
+  }
+}
+
+async function readState(file: string): Promise<StoredThread[]> {
+  try {
+    const all: unknown = JSON.parse(await fs.readFile(file, 'utf8'))?.threads;
+    if (!Array.isArray(all)) throw new Error('no list of threads');
+    const good = all.filter(isStoredThread);
+    if (good.length < all.length) await keepDamaged(file, `${all.length - good.length} unreadable thread(s)`);
+    return good;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') await keepDamaged(file, String(e));
+    return [];
+  }
+}
+
 async function restore() {
   const dir = stateDir();
   if (!dir) return;
-  let data: ReviewFile;
-  try {
-    data = JSON.parse(await fs.readFile(path.join(dir, 'review.json'), 'utf8'));
-  } catch {
-    return;
-  }
-  for (const t of data.threads ?? []) {
+  for (const t of await readState(path.join(dir, 'review.json'))) {
     const uri = uriOf(t.file);
-    let start = t.start;
+    const anchor: Anchor = { start: t.start, end: t.end, lines: t.anchor?.lines ?? t.snippet, context: t.anchor?.context };
+    let lines: string[] | undefined;
     try {
-      const { lines } = await linesOf(uri);
-      const at = locate(lines, t.snippet, t.start);
-      if (at >= 0) start = at;
+      ({ lines } = await linesOf(uri));
     } catch {
       // File gone: keep the thread at its old position so the comment is not lost.
     }
-    const end = start + (t.end - t.start);
-    const thread = newThread(uri, new vscode.Range(start, 0, end, 0), false);
-    threads.set(thread, { id: t.id, snippet: t.snippet });
+    const thread = newThread(uri, new vscode.Range(t.start, 0, t.end, 0), false);
+    const meta: ThreadMeta = { id: t.id, snippet: t.snippet, anchor, lost: true };
+    threads.set(thread, meta);
+    if (lines) findAgain(thread, meta, lines);
     thread.comments = t.notes.map((n) => new Note(n.body, vscode.CommentMode.Preview, { name: n.author }, thread));
     setResolved(thread, t.resolved);
   }
@@ -254,22 +346,30 @@ async function collect(): Promise<RenderedThread[]> {
     const uri = uriOf(t.file);
     let lines: string[] = [];
     let language = '';
+    let unsaved = false;
     try {
-      ({ lines, language } = await linesOf(uri));
+      ({ lines, language, unsaved } = await linesOf(uri));
     } catch {
-      // Deleted file: fall through with found = false.
+      // Deleted file: nothing will be found.
     }
-    const at = locate(lines, t.snippet, t.start);
-    const found = at >= 0 && lines.length > 0;
-    const start = found ? at : t.start;
-    const end = start + (t.end - t.start);
-    const quote = found
-      ? {
-          firstLine: Math.max(0, start - contextLines),
-          lines: lines.slice(Math.max(0, start - contextLines), end + 1 + contextLines),
-        }
-      : { firstLine: t.start, lines: t.snippet };
-    items.push({ thread: t, start, end, found, quote, language });
+    const place = relocate(lines, { start: t.start, end: t.end, lines: t.anchor?.lines ?? t.snippet, context: t.anchor?.context });
+    if (!place) {
+      items.push({ thread: t, start: t.start, end: t.end, found: false, quote: { firstLine: t.start, lines: t.snippet }, language, unsaved });
+      continue;
+    }
+    const { start, end, uncertain } = place;
+    const first = Math.max(0, start - contextLines);
+    items.push({
+      thread: t,
+      start,
+      end,
+      found: true,
+      quote: { firstLine: first, lines: lines.slice(first, end + 1 + contextLines) },
+      language,
+      changed: !sameLines(lines.slice(start, end + 1), t.snippet),
+      uncertain,
+      unsaved,
+    });
   }
   items.sort((a, b) => a.thread.file.localeCompare(b.thread.file) || a.start - b.start);
   return items;
@@ -286,10 +386,10 @@ async function gitInfo(cwd: string): Promise<string | undefined> {
   }
 }
 
-async function build(verdict: string, summary: string): Promise<{ md: string; count: number } | undefined> {
+async function build(verdict: string, summary: string): Promise<{ md: string; sent: StoredThread[] } | undefined> {
   const items = await collect();
   if (items.length === 0) {
-    vscode.window.showInformationMessage('Agent Review: no open comments. Hover a line number and click + to add one.');
+    noComments();
     return undefined;
   }
   const r = root() ?? '';
@@ -300,7 +400,7 @@ async function build(verdict: string, summary: string): Promise<{ md: string; co
     workspace: r,
     git: r ? await gitInfo(r) : undefined,
   });
-  return { md, count: items.length };
+  return { md, sent: items.map((i) => i.thread) };
 }
 
 async function preview() {
@@ -343,6 +443,7 @@ interface SubmitArgs {
  */
 async function submit(args?: unknown): Promise<string | undefined> {
   const given = isSubmitArgs(args) ? args : undefined;
+  if (!given && !(await readyToSubmit())) return undefined;
   const asked = given ? undefined : await askVerdict();
   if (!given && !asked) return undefined;
   const { verdict, summary } = given
@@ -375,11 +476,11 @@ async function submit(args?: unknown): Promise<string | undefined> {
   }
 
   if (given) {
-    if (given.after) await afterSubmit(given.after);
+    if (given.after) await afterSubmit(given.after, built.sent);
     return file;
   }
   const choice = await vscode.window.showInformationMessage(
-    `Review with ${built.count} comment${built.count === 1 ? '' : 's'} saved${sent} and copied to the clipboard.`,
+    `Review with ${built.sent.length} comment${built.sent.length === 1 ? '' : 's'} saved${sent} and copied to the clipboard.`,
     'Open',
     'Resolve submitted',
     'Delete submitted',
@@ -387,9 +488,9 @@ async function submit(args?: unknown): Promise<string | undefined> {
   if (choice === 'Open') {
     await vscode.window.showTextDocument(vscode.Uri.file(file), { viewColumn: vscode.ViewColumn.Beside });
   } else if (choice === 'Resolve submitted') {
-    await afterSubmit('resolve');
+    await afterSubmit('resolve', built.sent);
   } else if (choice === 'Delete submitted') {
-    await afterSubmit('delete');
+    await afterSubmit('delete', built.sent);
   }
   return file;
 }
@@ -399,14 +500,65 @@ function isSubmitArgs(a: unknown): a is SubmitArgs {
   return typeof a === 'object' && a !== null && typeof (a as SubmitArgs).verdict === 'string';
 }
 
-/** Resolve or delete every open thread (all of them were in the request). */
-async function afterSubmit(after: After) {
-  for (const thread of [...threads.keys()]) {
-    if (thread.contextValue === 'resolved' || thread.comments.length === 0) continue;
+/**
+ * Resolve or delete the threads that were in the request. The user may have kept
+ * working since: a thread added, replied to or edited after that stays open.
+ */
+async function afterSubmit(after: After, sent: StoredThread[]) {
+  const sentNotes = new Map(sent.map((t) => [t.id, JSON.stringify(t.notes)]));
+  const now = new Map(snapshot().map((t) => [t.id, JSON.stringify(t.notes)]));
+  for (const [thread, { id }] of [...threads]) {
+    if (!sentNotes.has(id) || sentNotes.get(id) !== now.get(id) || isEditing(thread)) continue;
     if (after === 'resolve') setResolved(thread, true);
     else removeThread(thread);
   }
   await save();
+}
+
+function isEditing(thread: vscode.CommentThread): boolean {
+  return thread.comments.some((c) => c.mode === vscode.CommentMode.Editing);
+}
+
+/** Before asking for a verdict: is there something to send, and is it all saved? */
+async function readyToSubmit(): Promise<boolean> {
+  await restored;
+  const editing = [...threads.keys()].filter((t) => t.contextValue !== 'resolved' && isEditing(t)).length;
+  if (editing > 0) {
+    const ok = await vscode.window.showWarningMessage(
+      `${editing} thread${editing === 1 ? ' has' : 's have'} a comment you are still editing.`,
+      { modal: true, detail: 'What you typed there is not in the review until you click Save in the comment.' },
+      'Submit without it',
+    );
+    if (!ok) return false;
+  }
+  const open = snapshot().filter((t) => !t.resolved);
+  if (open.length === 0) {
+    noComments();
+    return false;
+  }
+  const files = new Set(open.map((t) => uriOf(t.file).toString()));
+  const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && files.has(d.uri.toString()));
+  if (dirty.length > 0) {
+    const choice = await vscode.window.showWarningMessage(
+      `${dirty.length} commented file${dirty.length === 1 ? ' has' : 's have'} unsaved changes.`,
+      { modal: true, detail: 'The agent reads files from disk, so it would not see them.' },
+      'Save and submit',
+      'Submit anyway',
+    );
+    if (!choice) return false;
+    if (choice === 'Save and submit') {
+      for (const d of dirty) {
+        if (await d.save()) continue;
+        vscode.window.showErrorMessage(`Agent Review: could not save ${d.fileName}. The review was not submitted.`);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function noComments() {
+  vscode.window.showInformationMessage('Agent Review: no open comments. Hover a line number and click + to add one.');
 }
 
 async function askVerdict(): Promise<{ verdict: string; summary: string } | undefined> {
@@ -433,17 +585,15 @@ async function askVerdict(): Promise<{ verdict: string; summary: string } | unde
 async function addNote(reply: vscode.CommentReply, suggestion: boolean) {
   const thread = reply.thread;
   const meta = await ensureMeta(thread);
-  if (thread.comments.length === 0) {
-    // First comment: re-capture the lines, since the range may have been extended by dragging.
-    const r = rangeOf(thread);
-    meta.snippet = (await linesOf(thread.uri)).lines.slice(r.start.line, r.end.line + 1);
-    setResolved(thread, false);
-  }
+  // The code may have been edited between opening the box and writing the first comment.
+  if (thread.comments.length === 0) meta.snippet = meta.anchor.lines;
   if (suggestion) {
     const raw = (reply.text.trim() ? reply.text.trim() + '\n\n' : '') + suggestionBody(meta.snippet);
     thread.comments = [...thread.comments, new Note(raw, vscode.CommentMode.Editing, author(), thread)];
   } else {
     if (!reply.text.trim()) return;
+    // Resolved threads are not sent: a reply means there is something left to say.
+    setResolved(thread, false);
     thread.comments = [...thread.comments, new Note(reply.text, vscode.CommentMode.Preview, author(), thread)];
   }
   await save();
@@ -457,8 +607,9 @@ async function onSelection(suggestion: boolean) {
   if (sel.end.character === 0 && endLine > sel.start.line) endLine--;
   const range = new vscode.Range(sel.start.line, 0, endLine, 0);
   const thread = newThread(editor.document.uri, range, true);
-  const snippet = editor.document.getText().split(/\r?\n/).slice(sel.start.line, endLine + 1);
-  threads.set(thread, { id: newId(), snippet });
+  const anchor = capture(docLines(editor.document), sel.start.line, endLine);
+  const snippet = anchor.lines;
+  threads.set(thread, { id: newId(), snippet, anchor });
   if (suggestion) {
     thread.comments = [new Note(suggestionBody(snippet), vscode.CommentMode.Editing, author(), thread)];
   }
@@ -507,6 +658,8 @@ export function activate(context: vscode.ExtensionContext) {
   );
   cmd('agentReview.saveComment', (note: Note) => {
     updateNote(note, (n) => {
+      // A saved suggestion is a comment like any other: see addNote.
+      if (n.draft) setResolved(n.parent, false);
       n.raw = textOf(note.body);
       n.preview();
     });
@@ -555,7 +708,17 @@ export function activate(context: vscode.ExtensionContext) {
     return save();
   });
 
-  context.subscriptions.push(controller, statusItem, output);
+  context.subscriptions.push(
+    controller,
+    statusItem,
+    output,
+    vscode.workspace.onDidChangeTextDocument(onEdit),
+    vscode.workspace.onDidOpenTextDocument(onOpen),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      // Record where the comments are now, together with the file they refer to.
+      if (threadsIn(doc).length > 0) return save();
+    }),
+  );
   restored = restore().catch((e) => output.appendLine(`restore failed: ${e}`));
 }
 

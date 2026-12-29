@@ -1,20 +1,6 @@
 import { test } from 'node:test';
 import * as assert from "node:assert/strict";
-import { fence, lineLabel, locate, renderReview, suggestionBody, suggestionDiff, StoredThread } from '../render';
-
-test('locate keeps the original position when it still matches', () => {
-  assert.equal(locate(['a', 'b', 'a', 'b'], ['a', 'b'], 2), 2);
-});
-
-test('locate follows code that moved, preferring the nearest match', () => {
-  const lines = ['x', 'a', 'b', 'y', 'y', 'y', 'a', 'b'];
-  assert.equal(locate(lines, ['a', 'b'], 5), 6);
-  assert.equal(locate(lines, ['a', 'b'], 0), 1);
-});
-
-test('locate returns -1 when the code is gone', () => {
-  assert.equal(locate(['x'], ['a'], 0), -1);
-});
+import { fence, isStoredThread, lineLabel, renderReview, suggestionBody, suggestionDiff, StoredThread } from '../render';
 
 test('fence outgrows backticks inside the text', () => {
   assert.equal(fence('plain'), '```');
@@ -51,15 +37,6 @@ test('renderReview flags code that disappeared', () => {
   );
   assert.match(md, /no longer in the file/);
   assert.match(md, /\*\*Me:\*\*\n\nx/);
-});
-
-test('locate handles edge cases', () => {
-  assert.equal(locate([], ['a'], 0), -1, 'empty file');
-  assert.equal(locate(['a'], ['a', 'b'], 0), -1, 'snippet longer than the file');
-  assert.equal(locate(['x', 'a'], ['a'], 50), 1, 'hint past the end');
-  assert.equal(locate(['x', 'y'], [], 5), 1, 'empty snippet clamps the hint');
-  assert.equal(locate(['a', 'x', 'x', 'a'], ['a'], 2), 3, 'ties go to the later match only if nearer');
-  assert.equal(locate(['a', 'x', 'a'], ['a'], 1), 0, 'equal distance: first match');
 });
 
 test('lineLabel is 1-based', () => {
@@ -109,4 +86,34 @@ test('renderReview fences quotes that contain backticks', () => {
     { preamble: '', verdict: 'Comment', summary: '', workspace: '/w' },
   );
   assert.match(md, /````markdown\n1 \| ```\n````/);
+});
+
+const plain = (notes: string[], snippet = ['x']): StoredThread => ({
+  id: '1', file: 'a.py', start: 0, end: 0, snippet, resolved: false, notes: notes.map((body) => ({ author: 'Me', body })),
+});
+const opts = { preamble: '', verdict: 'Comment', summary: '', workspace: '/w' };
+
+test('renderReview keeps blank lines inside a suggestion', () => {
+  const body = '```suggestion\nimport os\n\n\ndef f():\n    pass\n```';
+  const md = renderReview([{ thread: plain([body]), start: 0, end: 0, found: true, quote: { firstLine: 0, lines: ['x'] }, language: 'python' }], opts);
+  assert.ok(md.includes(body));
+});
+
+test('renderReview shows the old code when it changed, and warns about doubtful places', () => {
+  const item = { thread: plain(['n'], ['old']), start: 0, end: 0, found: true, quote: { firstLine: 0, lines: ['new'] }, language: 'python' };
+  const md = renderReview([{ ...item, changed: true, uncertain: true, unsaved: true }], opts);
+  assert.match(md, /1 \| new\n```\n\nThe code has changed since the comment was written\. It was:\n\n```python\nold\n```/);
+  assert.match(md, /Several places in the file match/);
+  assert.match(md, /unsaved changes/);
+  assert.doesNotMatch(renderReview([item], opts), /has changed|Several places|unsaved/);
+});
+
+test('isStoredThread accepts old and new state, and rejects damaged entries', () => {
+  const t = plain(['n']);
+  assert.ok(isStoredThread(t), 'saved before 0.1.3');
+  assert.ok(isStoredThread({ ...t, anchor: { lines: ['x'], context: { before: [], after: [''] } } }));
+  for (const bad of [null, 'x', {}, { ...t, notes: undefined }, { ...t, start: -1 }, { ...t, end: 'x' }, { ...t, snippet: [1] },
+    { ...t, notes: [{ author: 'Me' }] }, { ...t, anchor: null }, { ...t, anchor: { lines: ['x'], context: {} } }]) {
+    assert.equal(isStoredThread(bad), false, JSON.stringify(bad));
+  }
 });

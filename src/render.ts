@@ -1,6 +1,8 @@
 // Pure functions for anchoring comments and rendering the review request.
 // No `vscode` import here, so this file can be unit-tested with plain node.
 
+import { Anchor } from './anchor';
+
 export interface ReviewNote {
   author: string;
   body: string;
@@ -10,11 +12,13 @@ export interface StoredThread {
   id: string;
   /** Path relative to the workspace root (absolute if outside it). */
   file: string;
-  /** 0-based, inclusive. */
+  /** Last known position: 0-based, inclusive. */
   start: number;
   end: number;
   /** The commented lines as they were when the thread was created. */
   snippet: string[];
+  /** What is needed to find the code again. Absent in state saved before 0.1.3. */
+  anchor?: Pick<Anchor, 'lines' | 'context'>;
   resolved: boolean;
   notes: ReviewNote[];
 }
@@ -22,21 +26,6 @@ export interface StoredThread {
 export interface ReviewFile {
   version: 1;
   threads: StoredThread[];
-}
-
-/**
- * Find where `snippet` now sits in `lines`. Prefers the original position,
- * then the match nearest to it. Returns -1 if the code is gone.
- */
-export function locate(lines: string[], snippet: string[], hint: number): number {
-  if (snippet.length === 0) return Math.min(hint, Math.max(lines.length - 1, 0));
-  const matchesAt = (i: number) => snippet.every((s, k) => lines[i + k] === s);
-  if (hint >= 0 && hint + snippet.length <= lines.length && matchesAt(hint)) return hint;
-  let best = -1;
-  for (let i = 0; i + snippet.length <= lines.length; i++) {
-    if (matchesAt(i) && (best < 0 || Math.abs(i - hint) < Math.abs(best - hint))) best = i;
-  }
-  return best;
 }
 
 /** A backtick fence long enough not to be closed by anything inside `text`. */
@@ -59,6 +48,28 @@ export interface RenderedThread {
   /** Lines to quote (current file content, or the old snippet if not found). */
   quote: { firstLine: number; lines: string[] };
   language: string;
+  /** The code was found, but it is no longer what was commented on. */
+  changed?: boolean;
+  /** Several places match the code equally well; this is the nearest. */
+  uncertain?: boolean;
+  /** The editor has changes to this file that are not on disk. */
+  unsaved?: boolean;
+}
+
+/** Whether `t`, read from disk, has everything needed to restore it. */
+export function isStoredThread(t: any): t is StoredThread {
+  const strings = (a: unknown) => Array.isArray(a) && a.every((s) => typeof s === 'string');
+  const line = (n: unknown) => Number.isInteger(n) && (n as number) >= 0;
+  return (
+    typeof t === 'object' && t !== null &&
+    typeof t.id === 'string' && typeof t.file === 'string' &&
+    line(t.start) && line(t.end) && t.end >= t.start &&
+    strings(t.snippet) &&
+    (t.anchor === undefined ||
+      (strings(t.anchor?.lines) &&
+        (t.anchor.context === undefined || (strings(t.anchor.context?.before) && strings(t.anchor.context?.after))))) &&
+    Array.isArray(t.notes) && t.notes.every((n: any) => typeof n?.author === 'string' && typeof n?.body === 'string')
+  );
 }
 
 export interface RenderOptions {
@@ -84,9 +95,15 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
     out.push(`## ${n + 1}. \`${t.file}:${lineLabel(item.start, item.end)}\``, '');
     if (!item.found) {
       out.push(
-        `> This code was at lines ${lineLabel(t.start, t.end)} when commented and is no longer in the file. The quote below is the old version.`,
+        `> This code was last seen at ${t.start === t.end ? 'line' : 'lines'} ${lineLabel(t.start, t.end)} and is no longer in the file. The quote below is the old version.`,
         '',
       );
+    }
+    if (item.uncertain) {
+      out.push('> Several places in the file match this code. This is the nearest one: check that it is the one the comment is about.', '');
+    }
+    if (item.unsaved) {
+      out.push('> This file has unsaved changes in the editor. The quote and line numbers come from there and may differ from the file on disk.', '');
     }
     const width = String(item.quote.firstLine + item.quote.lines.length).length;
     const numbered = item.quote.lines
@@ -94,13 +111,18 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
       .join('\n');
     const f = fence(numbered);
     out.push(`${f}${item.language}`, numbered, f, '');
+    if (item.changed) {
+      const old = t.snippet.join('\n');
+      const g = fence(old);
+      out.push('The code has changed since the comment was written. It was:', '', `${g}${item.language}`, old, g, '');
+    }
     const multi = t.notes.length > 1;
     for (const note of t.notes) {
       const body = note.body.trim();
       out.push(multi ? `**${note.author}:**\n\n${body}` : body, '');
     }
   });
-  return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+  return out.join('\n').trimEnd() + '\n';
 }
 
 /**

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Comments follow their code through edits, including when the commented lines themselves change.
+  The request then quotes the current code and the old version. Identical lines elsewhere in the
+  file are no longer mistaken for the commented ones.
+- "Resolve submitted" and "Delete submitted" only touch what was in the request: threads added,
+  replied to or edited since then stay open.
+- A `review.json` that cannot be read is copied to `review-damaged-<time>.json` before anything is
+  saved, and the file is now replaced in one step so that a crash cannot truncate it.
+- Replying to a resolved thread reopens it, so that the reply is sent.
+- Blank lines inside suggestions are kept as typed.
+- Suggestions that were never saved are left out of the request instead of being sent with the
+  original code. Submit warns about comments still being edited.
+- Submit offers to save commented files that have unsaved changes.
+
 ## 0.1.2
 
 - With no folder open (a single-file window), review state goes to the extension's global storage
