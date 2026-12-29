@@ -8,7 +8,7 @@ export interface Anchor {
   end: number;
   /** The lines from start to end, as last seen. */
   lines: string[];
-  /** Neighbouring lines, as last seen. Absent in state saved by versions before 0.1.3. */
+  /** Neighbouring lines, as last seen. Absent in state saved by versions before 0.2.0. */
   context?: { before: string[]; after: string[] };
 }
 
