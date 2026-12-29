@@ -117,3 +117,33 @@ test('isStoredThread accepts old and new state, and rejects damaged entries', ()
     assert.equal(isStoredThread(bad), false, JSON.stringify(bad));
   }
 });
+
+test('renderReview pinpoints a selection', () => {
+  const selection = { startLine: 0, startChar: 4, endLine: 0, endChar: 7, text: 'cat' };
+  const t = { ...plain(['n'], ['the cat sat']), selected: 'cat', selection };
+  const item = { thread: t, start: 11, end: 11, found: true, quote: { firstLine: 11, lines: ['the cat sat'] }, language: '', selection };
+  const md = renderReview([item], opts);
+  assert.match(md, /`a\.py:12:5-7`/);
+  assert.match(md, /about this part:\n\n```\ncat\n```/);
+  assert.doesNotMatch(md, /When the comment was written/);
+  const edited = renderReview([{ ...item, selection: { ...selection, text: 'cow' } }], opts);
+  assert.match(edited, /this part:\n\n```\ncow\n```\n\nWhen the comment was written, that part was:\n\n```\ncat\n```/);
+  assert.match(renderReview([{ ...item, selection: undefined }], opts), /`a\.py:12`[\s\S]*no longer there:\n\n```\ncat\n```/);
+  const lines = { ...selection, endLine: 2, endChar: 3 };
+  assert.match(renderReview([{ ...item, selection: lines }], opts), /`a\.py:12:5-14:3`/);
+});
+
+test('renderReview names the git version, and includes text that is not on disk', () => {
+  const item = { thread: plain(['n']), start: 0, end: 0, found: true, quote: { firstLine: 0, lines: ['x'] }, language: '' };
+  assert.match(renderReview([{ ...item, gitRef: 'HEAD' }], opts), /on the version at git ref `HEAD`/);
+  assert.match(renderReview([{ ...item, gitRef: '' }], opts), /on the version staged in git/);
+  const md = renderReview([item], { ...opts, texts: [{ name: 'Untitled-1', language: 'markdown', text: 'x\n```\ny' }] });
+  assert.match(md, /## Full text of `Untitled-1`\n[\s\S]*````markdown\nx\n```\ny\n````\n$/);
+});
+
+test('isStoredThread checks selections', () => {
+  const t = { ...plain(['n']), uri: 'untitled:Untitled-1', selected: 'x' };
+  assert.ok(isStoredThread({ ...t, selection: { startLine: 0, startChar: 0, endLine: 0, endChar: 1, text: 'x' } }));
+  assert.equal(isStoredThread({ ...t, selection: { text: 'x' } }), false);
+  assert.equal(isStoredThread({ ...t, uri: 3 }), false);
+});

@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import * as assert from 'assert';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { execFileSync } from 'child_process';
 import {
   Case, bodyOf, commentOn, preview, reset, root, runCases, select, setConfig, stored, waitFor, writeFile,
 } from './harness';
@@ -177,7 +178,7 @@ const cases: Case[] = [
     const thread: vscode.CommentThread = await vscode.commands.executeCommand('agentReview.commentSelection');
     await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'in a diff' });
     assert.equal(thread.uri.fsPath, after);
-    assert.match((await preview())!, /`diff\.ts:2`[\s\S]*x \+ 2/);
+    assert.match((await preview())!, /`diff\.ts:2:1-5`[\s\S]*x \+ 2/);
   }],
 
   ['submit writes the request, copies it, and can resolve what was sent', async () => {
@@ -303,7 +304,7 @@ const cases: Case[] = [
     assert.match((await preview())!, /unsaved changes/);
     await vscode.workspace.saveAll();
     assert.doesNotMatch((await preview())!, /unsaved changes/);
-    assert.equal((await stored()).threads[0].start, 2, 'saving the file records the new position');
+    await waitFor('the new position to be stored', async () => (await stored()).threads[0].start === 2);
   }],
 
   ['a suggestion that was never saved is not sent or stored', async () => {
@@ -348,6 +349,78 @@ const cases: Case[] = [
     } finally {
       await writeFile('late-go', '');
       await setConfig('sendCommand', undefined);
+    }
+  }],
+
+  ['a selection inside a line is pinpointed and followed', async () => {
+    const file = await writeFile('prose.md', 'Intro.\nthe cat saw the dog. More text.\n');
+    const editor = await select(file, 1, 1);
+    editor.selection = new vscode.Selection(1, 12, 1, 15); // the second `the`
+    const thread: vscode.CommentThread = await vscode.commands.executeCommand('agentReview.commentSelection');
+    assert.equal(await vscode.commands.executeCommand('agentReview.commentSelection'), thread, 'an empty box is reused');
+    assert.equal(thread.label, 'Agent Review: “the”');
+    await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'which dog?' });
+    let md = (await preview())!;
+    assert.match(md, /`prose\.md:2:13-15`/);
+    assert.match(md, /about this part:\n\n```\nthe\n```/);
+
+    // Now the first `the` is nearer to the old column than the commented one.
+    await editor.edit((e) => {
+      e.insert(new vscode.Position(0, 0), '#\n');
+      e.insert(new vscode.Position(1, 0), 'And so ');
+    });
+    md = (await preview())!;
+    assert.match(md, /`prose\.md:3:20-22`/);
+    await editor.document.save();
+    await waitFor('the new place to be stored', async () => (await stored()).threads[0].selection.startChar === 19);
+  }],
+
+  ['an untitled editor can be commented, and its text is sent', async () => {
+    const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content: 'first line\nsecond line\n' });
+    const editor = await vscode.window.showTextDocument(doc);
+    editor.selection = new vscode.Selection(1, 0, 1, 6);
+    const thread: vscode.CommentThread = await vscode.commands.executeCommand('agentReview.commentSelection');
+    await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'reword' });
+    const md = (await preview())!;
+    assert.match(md, /`Untitled-\d+:2:1-6`/);
+    assert.match(md, /## Full text of `Untitled-\d+`[\s\S]*first line\nsecond line/);
+    assert.doesNotMatch(md, /no longer|unsaved changes/);
+    assert.equal((await stored()).threads[0].uri, doc.uri.toString());
+    await vscode.window.showTextDocument(doc);
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    await waitFor('close', async () => doc.isClosed);
+    assert.match((await preview())!, /no longer in the file[\s\S]*2 \| second line/, 'once closed, the old text is quoted');
+  }],
+
+  ['a deleted line can be commented on the old side of a Git diff', async () => {
+    const file = await writeFile('repo/old.ts', 'keep\ndeleted line\nend\n');
+    const dir = path.dirname(file);
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: dir });
+    git('init', '-q');
+    git('add', '.');
+    git('commit', '-qm', 'x');
+    await fs.writeFile(file, 'keep\nend\n');
+    const api = (await vscode.extensions.getExtension<any>('vscode.git')!.activate()).getAPI(1);
+    await api.openRepository(vscode.Uri.file(dir));
+    const uri: vscode.Uri = api.toGitUri(vscode.Uri.file(file), 'HEAD');
+    await vscode.window.showTextDocument(uri);
+    vscode.window.activeTextEditor!.selection = new vscode.Selection(1, 0, 1, 12);
+    const thread: vscode.CommentThread = await vscode.commands.executeCommand('agentReview.commentSelection');
+    await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'why remove this?' });
+    const md = (await preview())!;
+    assert.match(md, /`repo\/old\.ts:2`\n\n> This comment is on the version at git ref `HEAD`/);
+    assert.match(md, /2 \| deleted line/);
+    assert.doesNotMatch(md, /no longer in the file/);
+    assert.equal((await stored()).threads[0].uri, uri.toString());
+  }],
+
+  ['other kinds of document are refused', async () => {
+    const reg = vscode.workspace.registerTextDocumentContentProvider('elsewhere', { provideTextDocumentContent: () => 'text\n' });
+    try {
+      await vscode.window.showTextDocument(vscode.Uri.parse('elsewhere:/a.txt'));
+      assert.equal(await vscode.commands.executeCommand('agentReview.commentSelection'), undefined);
+    } finally {
+      reg.dispose();
     }
   }],
 

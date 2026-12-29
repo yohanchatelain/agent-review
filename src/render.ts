@@ -1,7 +1,7 @@
 // Pure functions for anchoring comments and rendering the review request.
 // No `vscode` import here, so this file can be unit-tested with plain node.
 
-import { Anchor } from './anchor';
+import { Anchor, Selection } from './anchor';
 
 export interface ReviewNote {
   author: string;
@@ -10,8 +10,10 @@ export interface ReviewNote {
 
 export interface StoredThread {
   id: string;
-  /** Path relative to the workspace root (absolute if outside it). */
+  /** Path relative to the workspace root (absolute if outside it), or an untitled editor's name. */
   file: string;
+  /** Where to find the text when it is not the file on disk: an untitled editor, or a version in git. */
+  uri?: string;
   /** Last known position: 0-based, inclusive. */
   start: number;
   end: number;
@@ -19,6 +21,10 @@ export interface StoredThread {
   snippet: string[];
   /** What is needed to find the code again. Absent in state saved before 0.1.3. */
   anchor?: Pick<Anchor, 'lines' | 'context'>;
+  /** Set when the comment is about part of the lines: that text when the thread was created... */
+  selected?: string;
+  /** ...and where it is now. */
+  selection?: Selection;
   resolved: boolean;
   notes: ReviewNote[];
 }
@@ -38,6 +44,13 @@ export function lineLabel(start: number, end: number): string {
   return start === end ? `${start + 1}` : `${start + 1}-${end + 1}`;
 }
 
+/** `line:first-last` columns, or `line:column-line:column`. 1-based, inclusive. */
+export function selectionLabel(start: number, s: Selection): string {
+  const first = `${start + s.startLine + 1}:${s.startChar + 1}`;
+  // A selection that ends just after a line break ends at column 0: show the break's line as is.
+  return s.startLine === s.endLine ? `${first}-${s.endChar}` : `${first}-${start + s.endLine + 1}:${Math.max(1, s.endChar)}`;
+}
+
 export interface RenderedThread {
   thread: StoredThread;
   /** Where the code is now; equals thread.start/end if unchanged. */
@@ -48,6 +61,10 @@ export interface RenderedThread {
   /** Lines to quote (current file content, or the old snippet if not found). */
   quote: { firstLine: number; lines: string[] };
   language: string;
+  /** Where the selected text is now, for a comment on part of the lines. */
+  selection?: Selection;
+  /** The comment is on this git version of the file ('' or '~': the staged one). */
+  gitRef?: string;
   /** The code was found, but it is no longer what was commented on. */
   changed?: boolean;
   /** Several places match the code equally well; this is the nearest. */
@@ -65,6 +82,11 @@ export function isStoredThread(t: any): t is StoredThread {
     typeof t.id === 'string' && typeof t.file === 'string' &&
     line(t.start) && line(t.end) && t.end >= t.start &&
     strings(t.snippet) &&
+    (t.uri === undefined || typeof t.uri === 'string') &&
+    (t.selected === undefined || typeof t.selected === 'string') &&
+    (t.selection === undefined ||
+      (typeof t.selection?.text === 'string' &&
+        [t.selection.startLine, t.selection.startChar, t.selection.endLine, t.selection.endChar].every(line))) &&
     (t.anchor === undefined ||
       (strings(t.anchor?.lines) &&
         (t.anchor.context === undefined || (strings(t.anchor.context?.before) && strings(t.anchor.context?.after))))) &&
@@ -78,6 +100,8 @@ export interface RenderOptions {
   summary: string;
   workspace: string;
   git?: string;
+  /** Commented texts that are not on disk, quoted whole so that the agent can read them. */
+  texts?: { name: string; language: string; text: string }[];
 }
 
 export function renderReview(items: RenderedThread[], opts: RenderOptions): string {
@@ -92,7 +116,12 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
 
   items.forEach((item, n) => {
     const t = item.thread;
-    out.push(`## ${n + 1}. \`${t.file}:${lineLabel(item.start, item.end)}\``, '');
+    const place = item.selection ? selectionLabel(item.start, item.selection) : lineLabel(item.start, item.end);
+    out.push(`## ${n + 1}. \`${t.file}:${place}\``, '');
+    if (item.gitRef !== undefined) {
+      const version = item.gitRef === '' || item.gitRef === '~' ? 'the version staged in git' : `the version at git ref \`${item.gitRef}\``;
+      out.push(`> This comment is on ${version}, not on the file as it is now. Line numbers are for that version.`, '');
+    }
     if (!item.found) {
       out.push(
         `> This code was last seen at ${t.start === t.end ? 'line' : 'lines'} ${lineLabel(t.start, t.end)} and is no longer in the file. The quote below is the old version.`,
@@ -116,12 +145,28 @@ export function renderReview(items: RenderedThread[], opts: RenderOptions): stri
       const g = fence(old);
       out.push('The code has changed since the comment was written. It was:', '', `${g}${item.language}`, old, g, '');
     }
+    if (t.selected !== undefined) {
+      const quoteText = (intro: string, text: string) => {
+        const g = fence(text);
+        out.push(intro, '', g, text, g, '');
+      };
+      if (!item.selection) {
+        quoteText('The comment is about this text, which is no longer there:', t.selected);
+      } else {
+        quoteText('The comment is about this part:', item.selection.text);
+        if (item.selection.text !== t.selected) quoteText('When the comment was written, that part was:', t.selected);
+      }
+    }
     const multi = t.notes.length > 1;
     for (const note of t.notes) {
       const body = note.body.trim();
       out.push(multi ? `**${note.author}:**\n\n${body}` : body, '');
     }
   });
+  for (const { name, language, text } of opts.texts ?? []) {
+    const f = fence(text);
+    out.push(`## Full text of \`${name}\``, '', 'This text is in an unsaved editor, not in a file on disk.', '', `${f}${language}`, text, f, '');
+  }
   return out.join('\n').trimEnd() + '\n';
 }
 

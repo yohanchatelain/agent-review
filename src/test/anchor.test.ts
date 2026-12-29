@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { Anchor, Change, capture, relocate, shift } from '../anchor';
+import { Anchor, Change, capture, findSelection, relocate, select, shift, shiftSelection } from '../anchor';
 
 const PY = ['def a():', '  return None', 'def b():', '  return None', 'def c():', '  return None', ''];
 const at = (start: number, end = start, uncertain = false) => ({ start, end, uncertain });
@@ -72,4 +72,38 @@ test('shift applies several edits from one change in any order', () => {
   const edits = [edit(0, 0, 0, 0, '#\n'), edit(1, 3, 1, 3, '\nnew')];
   assert.deepEqual(shift(a, edits), { start: 2, end: 4 });
   assert.deepEqual(shift(a, [...edits].reverse()), { start: 2, end: 4 });
+});
+
+const LINE = 'the cat and the dog';
+
+test('select keeps part of a line, and ignores whole lines and blanks', () => {
+  assert.deepEqual(select([LINE], 12, 15), { startLine: 0, startChar: 12, endLine: 0, endChar: 15, text: 'the' });
+  assert.deepEqual(select(['a one', 'mid', 'two b'], 2, 3)?.text, 'one\nmid\ntwo');
+  assert.equal(select(['  x = 1'], 2, 7), undefined, 'the whole line but its indentation');
+  assert.equal(select(['a', 'b'], 0, 1), undefined, 'whole lines');
+  assert.equal(select([LINE], 4, 4), undefined, 'a bare cursor');
+  assert.equal(select([LINE], 3, 4), undefined, 'only a space');
+});
+
+test('findSelection takes the same place, else the nearest copy', () => {
+  const s = select([LINE], 12, 15)!;
+  assert.equal(findSelection([LINE], s)?.startChar, 12);
+  assert.equal(findSelection(['x ' + LINE], s)?.startChar, 14);
+  assert.equal(findSelection(['gone'], s), undefined);
+  const two = select(['a one', 'two b'], 2, 3)!;
+  assert.deepEqual(findSelection(['new', 'a one', 'two b'], two), { startLine: 1, startChar: 2, endLine: 2, endChar: 3, text: 'one\ntwo' });
+});
+
+test('shiftSelection follows edits, even next to copies of the text', () => {
+  const s = select([LINE], 12, 15)!; // the second `the`, on line 5
+  const go = (after: string[], to: number, ...c: Change[]) => shiftSelection(s, c, 5, to, after);
+  assert.equal(go(['the big cat and the dog'], 5, edit(5, 4, 5, 4, 'big '))?.startChar, 16, 'typing before');
+  assert.equal(go(['cat and the dog'], 5, edit(5, 0, 5, 4, ''))?.startChar, 8, 'deleting before');
+  assert.equal(go([LINE + '!'], 5, edit(5, 19, 5, 19, '!'))?.startChar, 12, 'typing after');
+  assert.equal(go([LINE], 7, edit(0, 0, 0, 0, '#\n#\n'))?.startChar, 12, 'lines above');
+  assert.deepEqual(go(['the cat', 'and the dog'], 5, edit(5, 7, 5, 8, '\n')),
+    { startLine: 1, startChar: 4, endLine: 1, endChar: 7, text: 'the' }, 'line split before it');
+  assert.equal(go(['the cat and thXe dog'], 5, edit(5, 14, 5, 14, 'X'))?.text, 'thXe', 'typing inside');
+  assert.equal(go(['the cat and  dog'], 5, edit(5, 12, 5, 15, '')), undefined, 'deleted');
+  assert.equal(go(['the cat and dog'], 5, edit(5, 14, 5, 16, '')), undefined, 'cut across the edge');
 });

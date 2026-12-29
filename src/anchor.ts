@@ -128,3 +128,97 @@ export function shift(a: Anchor, changes: readonly Change[]): { start: number; e
   }
   return { start, end };
 }
+
+/** Part of the commented lines. Line numbers count from the first commented line. */
+export interface Selection {
+  startLine: number;
+  startChar: number;
+  endLine: number;
+  endChar: number;
+  /** The selected text, as last seen. */
+  text: string;
+}
+
+type Span = Omit<Selection, 'text'>;
+
+function textIn(lines: string[], s: Span): string {
+  const part = lines.slice(s.startLine, s.endLine + 1);
+  if (part.length === 0) return '';
+  // End first: on a single line, cutting the start would move the end.
+  part[part.length - 1] = part[part.length - 1].slice(0, s.endChar);
+  part[0] = part[0].slice(s.startChar);
+  return part.join('\n');
+}
+
+/** The selection from `startChar` in the first of `lines` to `endChar` in the last.
+ * Undefined if it is empty, or covers whole lines (give or take indentation). */
+export function select(lines: string[], startChar: number, endChar: number): Selection | undefined {
+  const span = { startLine: 0, startChar, endLine: lines.length - 1, endChar };
+  const text = textIn(lines, span);
+  const last = lines[lines.length - 1] ?? '';
+  const whole = (lines[0] ?? '').slice(0, startChar).trim() === '' && last.slice(endChar).trim() === '';
+  return whole || text.trim() === '' ? undefined : { ...span, text };
+}
+
+/** Find the selected text in the commented lines: same place, else the nearest copy. */
+export function findSelection(lines: string[], s: Selection): Selection | undefined {
+  if (textIn(lines, s) === s.text) return s;
+  const all = lines.join('\n');
+  const starts: number[] = [];
+  let offset = 0;
+  for (const l of lines) {
+    starts.push(offset);
+    offset += l.length + 1;
+  }
+  const hint = (starts[s.startLine] ?? offset) + s.startChar;
+  let best = -1;
+  for (let i = all.indexOf(s.text); i >= 0; i = all.indexOf(s.text, i + 1)) {
+    if (best < 0 || Math.abs(i - hint) < Math.abs(best - hint)) best = i;
+  }
+  if (best < 0) return undefined;
+  const place = (at: number) => {
+    let line = starts.length - 1;
+    while (starts[line] > at) line--;
+    return [line, at - starts[line]];
+  };
+  const [startLine, startChar] = place(best);
+  const [endLine, endChar] = place(best + s.text.length);
+  return { startLine, startChar, endLine, endChar, text: s.text };
+}
+
+/**
+ * Follow edits, as `shift` does for whole lines. `from` is the first commented line
+ * before the edits, `lines` the commented lines after them and `to` the first of those.
+ * Undefined if an edit cut across the edge of the selection or removed it.
+ */
+export function shiftSelection(s: Selection, changes: readonly Change[], from: number, to: number, lines: string[]): Selection | undefined {
+  type Pos = [line: number, char: number];
+  const compare = (a: Pos, b: Pos) => a[0] - b[0] || a[1] - b[1];
+  let start: Pos = [from + s.startLine, s.startChar];
+  let end: Pos = [from + s.endLine, s.endChar];
+  const ordered = [...changes].sort((x, y) => y.startLine - x.startLine || y.startChar - x.startChar);
+  for (const c of ordered) {
+    const a: Pos = [c.startLine, c.startChar];
+    const b: Pos = [c.endLine, c.endChar];
+    const added = c.text.split(/\r\n|\r|\n/);
+    // Where a position at or after the edit goes.
+    const move = ([line, char]: Pos): Pos => [
+      line + added.length - 1 - (c.endLine - c.startLine),
+      line !== c.endLine ? char : char - c.endChar + added[added.length - 1].length + (added.length === 1 ? c.startChar : 0),
+    ];
+    if (compare(b, start) <= 0) {
+      start = move(start);
+      end = move(end);
+    } else if (compare(a, end) >= 0) {
+      continue;
+    } else if (compare(a, start) >= 0 && compare(b, end) <= 0) {
+      end = move(end);
+    } else {
+      return undefined;
+    }
+  }
+  const span = { startLine: start[0] - to, startChar: start[1], endLine: end[0] - to, endChar: end[1] };
+  if (span.startLine < 0 || span.endLine >= lines.length) return undefined;
+  const text = textIn(lines, span);
+  return text === '' ? undefined : { ...span, text };
+}
