@@ -248,6 +248,23 @@
         "when": "editorTextFocus && resourceScheme =~ /^(file|vscode-remote|untitled|git)$/"
       }
     ],
+    "colors": [
+      {
+        "id": "agentReview.open",
+        "description": "Bar beside lines with a comment waiting for the agent.",
+        "defaults": { "dark": "#d29922", "light": "#9a6700", "highContrast": "#f0b72f", "highContrastLight": "#744500" }
+      },
+      {
+        "id": "agentReview.answered",
+        "description": "Bar beside lines with a comment the agent answered.",
+        "defaults": { "dark": "#4493f8", "light": "#0969da", "highContrast": "#71b7ff", "highContrastLight": "#0349b4" }
+      },
+      {
+        "id": "agentReview.resolved",
+        "description": "Bar beside lines with a resolved comment.",
+        "defaults": { "dark": "#3fb950", "light": "#1a7f37", "highContrast": "#26cd4d", "highContrastLight": "#055d20" }
+      }
+    ],
     "configuration": {
       "title": "Agent Review",
       "properties": {

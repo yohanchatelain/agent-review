@@ -75,6 +75,11 @@ let statusItem: vscode.StatusBarItem;
 let output: vscode.OutputChannel;
 let highlight: vscode.TextEditorDecorationType;
 
+/** Where a thread stands. Colours are contributed in package.json as `agentReview.<state>`. */
+type State = 'open' | 'answered' | 'resolved';
+const STATE_LABEL: Record<State, string> = { open: '🟡 Open', answered: '🔵 Answered', resolved: '🟢 Resolved' };
+let stateBars: Record<State, vscode.TextEditorDecorationType>;
+
 // ---------- helpers ----------
 
 function config() {
@@ -197,17 +202,22 @@ function newThread(uri: vscode.Uri, range: vscode.Range, expanded: boolean): vsc
   return thread;
 }
 
-/** Say which part of the lines the thread is about. */
+/** Say where the thread stands, and which part of the lines it is about. */
 function labelThread(thread: vscode.CommentThread, meta: ThreadMeta) {
-  if (meta.selected === undefined) return;
-  const text = meta.selected.replace(/\s+/g, ' ').trim();
-  thread.label = `Agent Review: “${text.length > 60 ? `${text.slice(0, 59)}…` : text}”`;
+  let label = thread.comments.length > 0 ? STATE_LABEL[stateOf(thread)] : 'Agent Review';
+  // VS Code leaves the thread wherever the edit put it, which can be next to unrelated code.
+  if (meta.lost) label += ' (outdated: this text was removed or rewritten)';
+  if (meta.selected !== undefined) {
+    const text = meta.selected.replace(/\s+/g, ' ').trim();
+    label += `: “${text.length > 60 ? `${text.slice(0, 59)}…` : text}”`;
+  }
+  if (thread.label !== label) thread.label = label;
 }
 
 function removeThread(thread: vscode.CommentThread) {
   threads.delete(thread);
   thread.dispose();
-  refreshHighlights();
+  refreshMarks();
 }
 
 // ---------- following the code ----------
@@ -260,19 +270,33 @@ function onEdit(e: vscode.TextDocumentChangeEvent) {
     if (to) moveTo(thread, meta, lines, to.start, to.end, changes);
     else findAgain(thread, meta, lines);
   }
-  refreshHighlights();
+  refreshMarks();
 }
 
 /** The file may have changed on disk while it was closed. */
 function onOpen(doc: vscode.TextDocument) {
   const lines = docLines(doc);
   for (const [thread, meta] of threadsIn(doc)) findAgain(thread, meta, lines);
-  refreshHighlights();
+  refreshMarks();
 }
 
-/** Mark the exact text of comments on part of a line: VS Code only marks whole lines. */
-function refreshHighlights() {
+function stateOf(thread: vscode.CommentThread): State {
+  if (thread.contextValue === 'resolved') return 'resolved';
+  return (thread.comments[thread.comments.length - 1] as Note | undefined)?.agent ? 'answered' : 'open';
+}
+
+/** Show where each thread stands, in its title and beside its lines, and mark the exact
+ * text of comments on part of a line: VS Code only marks whole lines. */
+function refreshMarks() {
+  for (const [thread, meta] of threads) labelThread(thread, meta);
   for (const editor of vscode.window.visibleTextEditors) {
+    const placed = threadsIn(editor.document).filter(([thread, m]) => !m.lost && thread.comments.length > 0);
+    for (const state of Object.keys(stateBars) as State[]) {
+      editor.setDecorations(
+        stateBars[state],
+        placed.filter(([thread]) => stateOf(thread) === state).map(([, m]) => new vscode.Range(m.anchor.start, 0, m.anchor.end, 0)),
+      );
+    }
     const ranges = threadsIn(editor.document)
       .filter(([thread, m]) => !m.lost && !m.selectionLost && thread.comments.length > 0 && thread.contextValue !== 'resolved')
       .flatMap(([, { anchor, selection: s }]) =>
@@ -336,7 +360,7 @@ let saveChain: Promise<unknown> = Promise.resolve();
 /** Resolves to whether the state was written. */
 function save(): Promise<boolean> {
   refreshStatus();
-  refreshHighlights();
+  refreshMarks();
   const done = saveChain
     .then(() => restored)
     .then(async () => {
@@ -407,7 +431,7 @@ async function restore() {
     setResolved(thread, t.resolved);
   }
   refreshStatus();
-  refreshHighlights();
+  refreshMarks();
 }
 
 function plural(n: number, word: string): string {
@@ -753,6 +777,16 @@ async function openClaudePanel(file: string): Promise<boolean> {
   return vscode.env.openExternal(await vscode.env.asExternalUri(link));
 }
 
+const CODEX_EXTENSION = 'openai.chatgpt';
+const CODEX_ATTACH = 'chatgpt.addFileToThread';
+
+/** The Codex extension has no way to fill in a prompt, but it can attach a file. */
+async function attachToCodex(file: string): Promise<boolean> {
+  await vscode.extensions.getExtension(CODEX_EXTENSION)?.activate();
+  await vscode.commands.executeCommand(CODEX_ATTACH, vscode.Uri.file(file));
+  return true;
+}
+
 async function targets(): Promise<Target[]> {
   const list: Target[] = [];
   for (const terminal of vscode.window.terminals) {
@@ -771,6 +805,15 @@ async function targets(): Promise<Target[]> {
       label: '$(comment-discussion) Claude Code panel',
       detail: 'Opens a new conversation with the prompt filled in: press Enter there to send it.',
       send: openClaudePanel,
+    });
+  }
+  const codex = vscode.extensions.getExtension(CODEX_EXTENSION);
+  if (codex?.packageJSON?.contributes?.commands?.some((c: any) => c?.command === CODEX_ATTACH)) {
+    list.push({
+      key: 'panel:codex',
+      label: '$(comment-discussion) Codex panel',
+      detail: 'Attaches the review to the current Codex chat: type a message such as “Address this review”, then press Enter.',
+      send: attachToCodex,
     });
   }
   for (const agent of agents()) {
@@ -803,7 +846,11 @@ async function handOver(file: string, to?: string): Promise<string> {
   }
   const name = target?.label.replace(/^\$\([\w-]+\) /, '') ?? to;
   try {
-    if (target && (await target.send(file))) return target.key === 'panel:claude' ? ', and opened in the Claude Code panel' : `, and sent to ${name}`;
+    if (target && (await target.send(file))) {
+      if (target.key === 'panel:claude') return ', and opened in the Claude Code panel';
+      if (target.key === 'panel:codex') return ', and attached to the Codex chat';
+      return `, and sent to ${name}`;
+    }
   } catch (e) {
     output.appendLine(`sending to ${name} failed: ${e}`);
   }
@@ -1071,6 +1118,17 @@ export function activate(context: vscode.ExtensionContext) {
     rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
   });
 
+  const bar = (state: State) =>
+    vscode.window.createTextEditorDecorationType({
+      isWholeLine: true,
+      borderStyle: 'solid',
+      borderWidth: '0 0 0 3px',
+      borderColor: new vscode.ThemeColor(`agentReview.${state}`),
+      overviewRulerColor: new vscode.ThemeColor(`agentReview.${state}`),
+      overviewRulerLane: vscode.OverviewRulerLane.Right,
+    });
+  stateBars = { open: bar('open'), answered: bar('answered'), resolved: bar('resolved') };
+
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
 
   const cmd = (id: string, fn: (...args: any[]) => unknown) =>
@@ -1145,8 +1203,9 @@ export function activate(context: vscode.ExtensionContext) {
     statusItem,
     output,
     highlight,
+    ...Object.values(stateBars),
     ...watchReplies(),
-    vscode.window.onDidChangeVisibleTextEditors(refreshHighlights),
+    vscode.window.onDidChangeVisibleTextEditors(refreshMarks),
     vscode.workspace.onDidChangeTextDocument(onEdit),
     vscode.workspace.onDidOpenTextDocument(onOpen),
     vscode.workspace.onDidSaveTextDocument((doc) => {

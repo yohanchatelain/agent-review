@@ -120,6 +120,7 @@ const cases: Case[] = [
     await commentOn(file, 2, 2, 'beta');
     await vscode.commands.executeCommand('agentReview.resolveThread', a);
     assert.equal(a.state, vscode.CommentThreadState.Resolved);
+    assert.equal(a.label, '🟢 Resolved');
     assert.equal((await stored()).threads.find((t: any) => t.notes[0].body === 'alpha').resolved, true);
     let md = (await preview())!;
     assert.doesNotMatch(md, /alpha/);
@@ -275,11 +276,13 @@ const cases: Case[] = [
 
   ['deleted code is found again after an undo', async () => {
     const file = await writeFile('undo.ts', FN);
-    await commentOn(file, 1, 1, 'back soon');
+    const thread = await commentOn(file, 1, 1, 'back soon');
     await vscode.window.activeTextEditor!.edit((e) => e.delete(new vscode.Range(1, 0, 2, 0)));
     assert.match((await preview())!, /no longer in the file/);
     await vscode.window.showTextDocument(vscode.Uri.file(file));
+    assert.match(thread.label!, /^🟡 Open \(outdated/);
     await vscode.commands.executeCommand('undo');
+    await waitFor('the thread to be current again', async () => thread.label === '🟡 Open');
     const md = (await preview())!;
     assert.match(md, /`undo\.ts:2`/);
     assert.doesNotMatch(md, /no longer in the file|has changed/);
@@ -360,6 +363,7 @@ const cases: Case[] = [
     assert.equal(await vscode.commands.executeCommand('agentReview.commentSelection'), thread, 'an empty box is reused');
     assert.equal(thread.label, 'Agent Review: “the”');
     await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'which dog?' });
+    assert.equal(thread.label, '🟡 Open: “the”');
     let md = (await preview())!;
     assert.match(md, /`prose\.md:2:13-15`/);
     assert.match(md, /about this part:\n\n```\nthe\n```/);
@@ -441,6 +445,7 @@ const cases: Case[] = [
     assert.equal(thread.comments[1].author.name, 'Agent');
     assert.equal(thread.comments[1].contextValue, 'agentNote', 'no Edit button');
     assert.equal(thread.state, vscode.CommentThreadState.Unresolved, 'reopened');
+    assert.equal(thread.label, '🔵 Answered');
     await waitFor('the file to be removed', async () => fs.access(path.join(root(), rel)).then(() => false, () => true));
     const saved = (await stored()).threads.find((t: any) => t.id === id);
     assert.deepEqual(saved.notes[1], { author: 'Agent', body: 'Renamed.\n\nShould `f` change too?', agent: true });
