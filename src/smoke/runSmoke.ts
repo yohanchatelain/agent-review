@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { runTests } from '@vscode/test-electron';
+import { DAMAGED } from './damagedState';
 
 const root = path.resolve(__dirname, '../..');
 
@@ -37,6 +38,14 @@ async function main() {
     fs.writeFileSync(path.join(ws, 'r.ts'), 'new 1\nnew 2\n' + fs.readFileSync(path.join(ws, 'r.ts'), 'utf8'));
     fs.rmSync(path.join(ws, 'gone.ts'));
     await launch('restore-2', ws);
+
+    // A review.json that cannot be read.
+    for (const [suite, text] of Object.entries(DAMAGED)) {
+      const d = dir();
+      fs.mkdirSync(path.join(d, '.agent-review'));
+      fs.writeFileSync(path.join(d, '.agent-review', 'review.json'), text);
+      await launch(suite, d);
+    }
 
     // Multi-root workspace.
     const outer = dir();

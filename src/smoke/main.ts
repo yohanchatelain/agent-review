@@ -250,6 +250,107 @@ const cases: Case[] = [
     }
   }],
 
+  ['identical lines: the comment stays on its own copy', async () => {
+    const file = await writeFile('same.py', 'def a():\n  return None\ndef b():\n  return None\ndef c():\n  return None\n');
+    const thread = await commentOn(file, 3, 3, 'about b');
+    await vscode.window.activeTextEditor!.edit((e) => e.insert(new vscode.Position(0, 0), '#\n#\n'));
+    assert.match((await preview())!, /`same\.py:6`/);
+    assert.equal(thread.range!.start.line, 5, 'the thread moves too');
+  }],
+
+  ['code that moved and was edited is still found, with its old version', async () => {
+    const file = await writeFile('edited.ts', 'one\ntwo\nthree\nfour\n');
+    await commentOn(file, 2, 2, 'about three');
+    await vscode.window.activeTextEditor!.edit((e) => {
+      e.insert(new vscode.Position(0, 0), '#\n#\n');
+      e.insert(new vscode.Position(2, 5), '!');
+    });
+    const md = (await preview())!;
+    assert.match(md, /`edited\.ts:5`/);
+    assert.match(md, /5 \| three!/);
+    assert.match(md, /It was:\n\n```typescript\nthree\n```/);
+    assert.doesNotMatch(md, /no longer in the file/);
+  }],
+
+  ['deleted code is found again after an undo', async () => {
+    const file = await writeFile('undo.ts', FN);
+    await commentOn(file, 1, 1, 'back soon');
+    await vscode.window.activeTextEditor!.edit((e) => e.delete(new vscode.Range(1, 0, 2, 0)));
+    assert.match((await preview())!, /no longer in the file/);
+    await vscode.window.showTextDocument(vscode.Uri.file(file));
+    await vscode.commands.executeCommand('undo');
+    const md = (await preview())!;
+    assert.match(md, /`undo\.ts:2`/);
+    assert.doesNotMatch(md, /no longer in the file|has changed/);
+  }],
+
+  ['a file rewritten on disk by the agent keeps its comments in place', async () => {
+    const file = await writeFile('agent.ts', 'one\ntwo\nthree\nfour\n');
+    await commentOn(file, 2, 2, 'about three');
+    await fs.writeFile(file, '#\none\ntwo\nTHREE\nfour\n');
+    await waitFor('reload', async () => vscode.window.activeTextEditor!.document.getText().includes('THREE'));
+    const md = (await preview())!;
+    assert.match(md, /`agent\.ts:4`/);
+    assert.match(md, /4 \| THREE/);
+  }],
+
+  ['unsaved changes in the file are pointed out', async () => {
+    const file = await writeFile('dirty.ts', FN);
+    await commentOn(file, 1, 1, 'x');
+    assert.doesNotMatch((await preview())!, /unsaved changes/);
+    await vscode.window.showTextDocument(vscode.Uri.file(file));
+    await vscode.window.activeTextEditor!.edit((e) => e.insert(new vscode.Position(0, 0), '#\n'));
+    assert.match((await preview())!, /unsaved changes/);
+    await vscode.workspace.saveAll();
+    assert.doesNotMatch((await preview())!, /unsaved changes/);
+    assert.equal((await stored()).threads[0].start, 2, 'saving the file records the new position');
+  }],
+
+  ['a suggestion that was never saved is not sent or stored', async () => {
+    const file = await writeFile('unsaved-suggestion.ts', FN);
+    const thread = await commentOn(file, 1, 1, 'real');
+    await vscode.commands.executeCommand('agentReview.addSuggestion', { thread, text: '' });
+    assert.doesNotMatch((await preview())!, /^```suggestion/m);
+    assert.deepEqual((await stored()).threads[0].notes.map((n: any) => n.body), ['real']);
+    await vscode.commands.executeCommand('agentReview.submit', { verdict: 'Comment', after: 'delete' });
+    assert.equal(thread.comments.length, 2, 'the thread being written in is not deleted');
+    await vscode.commands.executeCommand('agentReview.saveComment', thread.comments[1]);
+    assert.match((await preview())!, /^```suggestion/m);
+  }],
+
+  ['a reply reopens a resolved thread', async () => {
+    const file = await writeFile('reply.ts', FN);
+    const thread = await commentOn(file, 1, 1, 'first');
+    await vscode.commands.executeCommand('agentReview.resolveThread', thread);
+    await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'still broken' });
+    assert.equal(thread.state, vscode.CommentThreadState.Unresolved);
+    assert.match((await preview())!, /still broken/);
+    await vscode.commands.executeCommand('agentReview.resolveThread', thread);
+    await vscode.commands.executeCommand('agentReview.addSuggestion', { thread, text: '' });
+    await vscode.commands.executeCommand('agentReview.saveComment', thread.comments[2]);
+    assert.equal(thread.state, vscode.CommentThreadState.Unresolved, 'so does a suggestion');
+  }],
+
+  ['comments written while a review is being sent are kept', async () => {
+    const file = await writeFile('sending.ts', FN);
+    await commentOn(file, 0, 0, 'sent');
+    const answered = await commentOn(file, 1, 1, 'sent, then replied to');
+    await setConfig('sendCommand', 'cat > late-started.md; while [ ! -e late-go ]; do sleep 0.05; done');
+    try {
+      const submitted = vscode.commands.executeCommand<string>('agentReview.submit', { verdict: 'Comment', after: 'delete' });
+      await waitFor('the send command', () => fs.stat(path.join(root(), 'late-started.md')));
+      await commentOn(file, 2, 2, 'late');
+      await vscode.commands.executeCommand('agentReview.addComment', { thread: answered, text: 'late reply' });
+      await writeFile('late-go', '');
+      assert.doesNotMatch(await fs.readFile(await submitted, 'utf8'), /late/);
+      const left = (await stored()).threads.map((t: any) => t.notes.map((n: any) => n.body));
+      assert.deepEqual(left, [['sent, then replied to', 'late reply'], ['late']]);
+    } finally {
+      await writeFile('late-go', '');
+      await setConfig('sendCommand', undefined);
+    }
+  }],
+
   ['discard all', async () => {
     const file = await writeFile('discard.ts', FN);
     await commentOn(file, 1, 1, 'a');
