@@ -778,15 +778,16 @@ async function openClaudePanel(file: string): Promise<boolean> {
 }
 
 const CODEX_EXTENSION = 'openai.chatgpt';
-const CODEX_ATTACH = 'chatgpt.addFileToThread';
+const CODEX_OPEN = 'chatgpt.openSidebar';
 
-/** The Codex extension has no way to fill in a prompt, but it can attach a file. The
- * prompt goes on the clipboard, in place of the request, which is attached. */
-async function attachToCodex(file: string): Promise<boolean> {
+/** The Codex extension has no way to fill in a prompt, so it goes on the clipboard, in
+ * place of the request. Not attached as a file: that can be sent with an empty message,
+ * and Codex does not act on what an attachment says. */
+async function openCodexPanel(file: string): Promise<boolean> {
   const prompt = promptFor(pathsOf(file).relative);
   if (!prompt) return false;
   await vscode.extensions.getExtension(CODEX_EXTENSION)?.activate();
-  await vscode.commands.executeCommand(CODEX_ATTACH, vscode.Uri.file(file));
+  await vscode.commands.executeCommand(CODEX_OPEN);
   await vscode.env.clipboard.writeText(prompt);
   return true;
 }
@@ -812,12 +813,12 @@ async function targets(): Promise<Target[]> {
     });
   }
   const codex = vscode.extensions.getExtension(CODEX_EXTENSION);
-  if (codex?.packageJSON?.contributes?.commands?.some((c: any) => c?.command === CODEX_ATTACH)) {
+  if (codex?.packageJSON?.contributes?.commands?.some((c: any) => c?.command === CODEX_OPEN)) {
     list.push({
       key: 'panel:codex',
       label: '$(comment-discussion) Codex panel',
-      detail: 'Attaches the review to the current Codex chat and copies a prompt: paste it there, then press Enter.',
-      send: attachToCodex,
+      detail: 'Opens Codex and copies a prompt: paste it in the message box, then press Enter.',
+      send: openCodexPanel,
     });
   }
   for (const agent of agents()) {
@@ -855,7 +856,7 @@ async function handOver(file: string, to?: string): Promise<string> {
     if (target && (await target.send(file))) {
       if (target.key === 'panel:claude') return `${COPIED}, and opened in the Claude Code panel`;
       if (target.key === 'panel:codex') {
-        return 'attached to the Codex chat. To send it, paste in the Codex message box (the prompt is on the clipboard) and press Enter';
+        return 'saved, but not sent yet: paste in the Codex message box (the prompt is on the clipboard), then press Enter';
       }
       return `${COPIED}, and sent to ${name}`;
     }
