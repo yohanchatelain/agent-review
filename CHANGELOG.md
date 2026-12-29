@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The agent can answer in the comment threads: the request names a reply file for each comment, and
+  what the agent writes there shows up in the thread. **Go to next agent reply** walks through the
+  answers. Answered threads are left out of the next request until you reply.
+
 - Comment on part of a line: the selected text is highlighted, named in the thread title, and quoted
   in the request with its columns (`notes.md:12:18-44`).
 - Comment in untitled editors (the request includes their whole text) and on the old side of Git

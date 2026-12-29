@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from "node:assert/strict";
-import { fence, isStoredThread, lineLabel, renderReview, suggestionBody, suggestionDiff, StoredThread } from '../render';
+import { fence, isAnswered, isStoredThread, lineLabel, renderReview, suggestionBody, suggestionDiff, StoredThread } from '../render';
 
 test('fence outgrows backticks inside the text', () => {
   assert.equal(fence('plain'), '```');
@@ -146,4 +146,20 @@ test('isStoredThread checks selections', () => {
   assert.ok(isStoredThread({ ...t, selection: { startLine: 0, startChar: 0, endLine: 0, endChar: 1, text: 'x' } }));
   assert.equal(isStoredThread({ ...t, selection: { text: 'x' } }), false);
   assert.equal(isStoredThread({ ...t, uri: 3 }), false);
+});
+
+test('isAnswered: the agent had the last word', () => {
+  const t = plain(['a', 'b']);
+  assert.equal(isAnswered(t), false);
+  t.notes[1].agent = true;
+  assert.equal(isAnswered(t), true);
+  assert.equal(isAnswered({ ...t, notes: [...t.notes, { author: 'Me', body: 'c' }] }), false);
+});
+
+test('renderReview explains reply files only when there are some', () => {
+  const item = { thread: plain(['n']), start: 0, end: 0, found: true, quote: { firstLine: 0, lines: ['x'] }, language: '' };
+  assert.doesNotMatch(renderReview([item], opts), /How to answer|Reply file/);
+  const md = renderReview([{ ...item, replyFile: 'r/1.md' }], opts);
+  assert.match(md, /## How to answer/);
+  assert.match(md, /\nn\n\nReply file: `r\/1\.md`\n$/);
 });

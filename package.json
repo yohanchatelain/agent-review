@@ -113,6 +113,12 @@
         "icon": "$(open-preview)"
       },
       {
+        "command": "agentReview.nextReply",
+        "title": "Go to next agent reply",
+        "category": "Agent Review",
+        "icon": "$(reply)"
+      },
+      {
         "command": "agentReview.discardAll",
         "title": "Discard all review comments",
         "category": "Agent Review"
@@ -195,7 +201,7 @@
         {
           "command": "agentReview.deleteComment",
           "group": "inline@2",
-          "when": "commentController == agentReview && comment == note"
+          "when": "commentController == agentReview && comment =~ /^(note|agentNote)$/"
         }
       ],
       "comments/comment/context": [
@@ -250,10 +256,15 @@
           "default": "Reviewer",
           "description": "Name shown on your comments."
         },
+        "agentReview.agentName": {
+          "type": "string",
+          "default": "Agent",
+          "description": "Name shown on the agent's replies."
+        },
         "agentReview.preamble": {
           "type": "string",
           "editPresentation": "multilineText",
-          "default": "Address every numbered comment below. Each one quotes the code it refers to as `path:line`. A ```suggestion block is the exact replacement for the quoted lines: apply it, or explain why not. When you are done, reply with what you did for each comment number.",
+          "default": "Address every numbered comment below. Each one quotes the code it refers to as `path:line`. A ```suggestion block is the exact replacement for the quoted lines: apply it, or explain why not. Answer every comment, by its number or in its reply file, with what you did.",
           "description": "Instructions placed at the top of every review request."
         },
         "agentReview.sendCommand": {

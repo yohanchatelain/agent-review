@@ -424,6 +424,64 @@ const cases: Case[] = [
     }
   }],
 
+  ['an agent reply lands in its thread, and the thread waits for the reviewer', async () => {
+    const file = await writeFile('reply-file.ts', FN);
+    const thread = await commentOn(file, 1, 1, 'rename y');
+    await commentOn(file, 2, 2, 'other');
+    const out: string = await vscode.commands.executeCommand('agentReview.submit', { verdict: 'Comment', after: 'resolve' });
+    const id = (await stored()).threads.find((t: any) => t.notes[0].body === 'rename y').id;
+    const md = await fs.readFile(out, 'utf8');
+    const rel = `.agent-review/replies/${id}.md`;
+    assert.match(md, /## How to answer/);
+    assert.ok(md.includes(`rename y\n\nReply file: \`${rel}\``), 'each comment names its reply file');
+
+    // Written straight into the folder, as an agent would: submit created it.
+    await fs.writeFile(path.join(root(), rel), 'Renamed.\n\nShould `f` change too?\n');
+    await waitFor('the reply', async () => thread.comments.length === 2);
+    assert.equal(thread.comments[1].author.name, 'Agent');
+    assert.equal(thread.comments[1].contextValue, 'agentNote', 'no Edit button');
+    assert.equal(thread.state, vscode.CommentThreadState.Unresolved, 'reopened');
+    await waitFor('the file to be removed', async () => fs.access(path.join(root(), rel)).then(() => false, () => true));
+    const saved = (await stored()).threads.find((t: any) => t.id === id);
+    assert.deepEqual(saved.notes[1], { author: 'Agent', body: 'Renamed.\n\nShould `f` change too?', agent: true });
+
+    assert.equal(await preview(), undefined, 'answered: not sent again');
+    assert.equal(await vscode.commands.executeCommand('agentReview.nextReply'), thread);
+    assert.equal(vscode.window.activeTextEditor?.document.uri.fsPath, file);
+    await vscode.commands.executeCommand('agentReview.addComment', { thread, text: 'Yes.' });
+    const next = (await preview())!;
+    assert.match(next, /\*\*Reviewer:\*\*\n\nrename y\n\n\*\*Agent:\*\*\n\nRenamed\.[\s\S]*\*\*Reviewer:\*\*\n\nYes\./);
+
+    // A second round uses the same file name.
+    await fs.writeFile(path.join(root(), rel), 'Done.');
+    await waitFor('the second reply', async () => thread.comments.length === 4);
+  }],
+
+  ['reply files that are empty, unknown or links are left alone', async () => {
+    const file = await writeFile('odd.ts', FN);
+    const thread = await commentOn(file, 1, 1, 'a');
+    const linked = await commentOn(file, 2, 2, 'b');
+    const marker = await commentOn(file, 0, 0, 'c');
+    const ids = Object.fromEntries((await stored()).threads.map((t: any) => [t.notes[0].body, t.id]));
+    const dir = path.join(root(), '.agent-review', 'replies');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, `${ids.a}.md`), ' \n');
+    await fs.writeFile(path.join(dir, 'nobody.md'), 'lost');
+    await fs.symlink(file, path.join(dir, `${ids.b}.md`));
+    await fs.writeFile(path.join(dir, `${ids.c}.md`), 'read');
+    try {
+      await waitFor('the valid reply', async () => marker.comments.length === 2);
+      assert.equal(thread.comments.length, 1);
+      assert.equal(linked.comments.length, 1);
+      await waitFor('its file to be removed', async () => (await fs.readdir(dir)).length === 3);
+      // An empty file gets its text later.
+      await fs.writeFile(path.join(dir, `${ids.a}.md`), 'now written');
+      await waitFor('the late text', async () => thread.comments.length === 2);
+    } finally {
+      await fs.rm(dir, { recursive: true });
+    }
+  }],
+
   ['discard all', async () => {
     const file = await writeFile('discard.ts', FN);
     await commentOn(file, 1, 1, 'a');

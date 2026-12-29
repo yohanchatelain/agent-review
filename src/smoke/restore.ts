@@ -1,9 +1,9 @@
 // Restoring threads after a restart. runSmoke.ts launches VS Code twice on the same
-// folder: `restore-1` leaves threads behind, then (between the launches) the runner
-// inserts two lines at the top of r.ts and deletes gone.ts; `restore-2` checks them.
+// folder: `restore-1` leaves threads behind, between.ts changes the files, and
+// `restore-2` checks the threads.
 import * as vscode from 'vscode';
 import * as assert from 'assert';
-import { Case, commentOn, preview, root, runCases, select, stored, writeFile } from './harness';
+import { Case, commentOn, preview, root, runCases, select, stored, waitFor, writeFile } from './harness';
 
 export const R_TS = 'a\nb\nc\nd\n';
 
@@ -33,12 +33,18 @@ export async function runSecond(): Promise<void> {
       // The first command activates the extension; the preview must wait for the
       // whole restore, not show what is restored so far.
       const md = (await preview())!;
-      assert.match(md, /- Comments: 3/, 'the resolved thread stays out of the request');
+      assert.match(md, /- Comments: [23]/, 'the resolved thread stays out; the answered one may have arrived already');
       assert.match(md, /`r\.ts:4-5`/, 'moved down by the two inserted lines');
       assert.match(md, /\*\*Reviewer:\*\*\n\nopen thread[\s\S]*second note/);
-      assert.match(md, /`words\.md:1:6-10`/, 'the selection is restored');
       assert.match(md, /`gone\.ts:1`[\s\S]*no longer in the file[\s\S]*1 \| old/);
       assert.doesNotMatch(md, /resolved thread/);
+    }],
+    ['a reply written while VS Code was closed is picked up', async () => {
+      const t = await waitFor('the reply', async () =>
+        (await stored()).threads.find((t: any) => t.notes[0].body === 'on a word' && t.notes.length === 2));
+      assert.equal(t.selection.text, 'words', 'the selection is restored');
+      assert.deepEqual(t.notes[1], { author: 'Agent', body: 'answered while closed', agent: true });
+      await vscode.commands.executeCommand('agentReview.resolveThread', await vscode.commands.executeCommand('agentReview.nextReply'));
     }],
     ['the resolved thread is still stored', async () => {
       const s = await stored();

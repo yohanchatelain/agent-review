@@ -34,6 +34,17 @@ Each open thread becomes a numbered section with `path:line`, the quoted code wi
 columns (`path:line:first-last`) and quotes that text. Resolved threads are left out.
 The instructions at the top come from `agentReview.preamble`.
 
+## The agent's answers
+
+The request names a reply file for each comment, `.agent-review/replies/<id>.md`. When the agent
+writes there, its text appears in the thread (a resolved thread reopens) and the file is removed.
+The status bar shows how many answers are waiting; **Agent Review: Go to next agent reply** walks
+through them.
+
+Then reply to send the thread again, with the whole conversation, or resolve it. Answered threads
+you did not reply to are left out of the next request. An answer to a thread you deleted cannot be
+shown: its file stays in the folder.
+
 ## Sending to an agent
 
 Leave `agentReview.sendCommand` empty and paste the request, or point an agent at
@@ -55,6 +66,7 @@ If the command fails, the request is still saved and on the clipboard, and its o
 | Setting | Default | |
 | --- | --- | --- |
 | `agentReview.reviewerName` | `Reviewer` | Name shown on your comments. |
+| `agentReview.agentName` | `Agent` | Name shown on the agent's replies. |
 | `agentReview.preamble` | instructions to address each numbered comment | Text at the top of every request. |
 | `agentReview.sendCommand` | empty | Shell command run on submit (see above). |
 | `agentReview.contextLines` | `0` | Lines of surrounding code quoted before and after each comment. |

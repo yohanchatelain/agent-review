@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { runTests } from '@vscode/test-electron';
+import { whileClosed } from './between';
 import { DAMAGED } from './damagedState';
 
 const root = path.resolve(__dirname, '../..');
@@ -12,11 +13,11 @@ function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agent-review-'));
 }
 
-async function launch(suite: string, open: string): Promise<void> {
+async function launch(suite: string, open: string, env: Record<string, string> = {}): Promise<void> {
   await runTests({
     extensionDevelopmentPath: root,
     extensionTestsPath: path.join(__dirname, 'index'),
-    extensionTestsEnv: { AGENT_REVIEW_SUITE: suite },
+    extensionTestsEnv: { AGENT_REVIEW_SUITE: suite, ...env },
     launchArgs: [open, '--disable-extensions', '--disable-workspace-trust'],
     vscodeExecutablePath: process.env.VSCODE_EXECUTABLE || undefined,
   });
@@ -35,8 +36,7 @@ async function main() {
     // Restore: two launches on the same folder, changing files in between.
     const ws = dir();
     await launch('restore-1', ws);
-    fs.writeFileSync(path.join(ws, 'r.ts'), 'new 1\nnew 2\n' + fs.readFileSync(path.join(ws, 'r.ts'), 'utf8'));
-    fs.rmSync(path.join(ws, 'gone.ts'));
+    whileClosed(ws);
     await launch('restore-2', ws);
 
     // A review.json that cannot be read.
@@ -46,6 +46,11 @@ async function main() {
       fs.writeFileSync(path.join(d, '.agent-review', 'review.json'), text);
       await launch(suite, d);
     }
+
+    // A single file, no folder.
+    const single = path.join(dir(), 'single.ts');
+    fs.writeFileSync(single, 'only line\n');
+    await launch('nofolder', single, { AGENT_REVIEW_FILE_UNDER_TEST: single });
 
     // Multi-root workspace.
     const outer = dir();
