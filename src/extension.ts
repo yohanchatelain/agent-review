@@ -777,21 +777,6 @@ async function openClaudePanel(file: string): Promise<boolean> {
   return vscode.env.openExternal(await vscode.env.asExternalUri(link));
 }
 
-const CODEX_EXTENSION = 'openai.chatgpt';
-const CODEX_OPEN = 'chatgpt.openSidebar';
-
-/** The Codex extension has no way to fill in a prompt, so it goes on the clipboard, in
- * place of the request. Not attached as a file: that can be sent with an empty message,
- * and Codex does not act on what an attachment says. */
-async function openCodexPanel(file: string): Promise<boolean> {
-  const prompt = promptFor(pathsOf(file).relative);
-  if (!prompt) return false;
-  await vscode.extensions.getExtension(CODEX_EXTENSION)?.activate();
-  await vscode.commands.executeCommand(CODEX_OPEN);
-  await vscode.env.clipboard.writeText(prompt);
-  return true;
-}
-
 async function targets(): Promise<Target[]> {
   const list: Target[] = [];
   for (const terminal of vscode.window.terminals) {
@@ -810,15 +795,6 @@ async function targets(): Promise<Target[]> {
       label: '$(comment-discussion) Claude Code panel',
       detail: 'Opens a new conversation with the prompt filled in: press Enter there to send it.',
       send: openClaudePanel,
-    });
-  }
-  const codex = vscode.extensions.getExtension(CODEX_EXTENSION);
-  if (codex?.packageJSON?.contributes?.commands?.some((c: any) => c?.command === CODEX_OPEN)) {
-    list.push({
-      key: 'panel:codex',
-      label: '$(comment-discussion) Codex panel',
-      detail: 'Opens Codex and copies a prompt: paste it in the message box, then press Enter.',
-      send: openCodexPanel,
     });
   }
   for (const agent of agents()) {
@@ -855,9 +831,6 @@ async function handOver(file: string, to?: string): Promise<string> {
   try {
     if (target && (await target.send(file))) {
       if (target.key === 'panel:claude') return `${COPIED}, and opened in the Claude Code panel`;
-      if (target.key === 'panel:codex') {
-        return 'saved, but not sent yet: paste in the Codex message box (the prompt is on the clipboard), then press Enter';
-      }
       return `${COPIED}, and sent to ${name}`;
     }
   } catch (e) {

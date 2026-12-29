@@ -3,7 +3,7 @@
 ## 0.2.0
 
 - Submit can hand the review to an agent directly: one already running in a VS Code terminal, a new
-  terminal (Claude Code or Codex, more with `agentReview.agents`), or the Claude Code or Codex panel.
+  terminal (Claude Code or Codex, more with `agentReview.agents`), or the Claude Code panel.
 - Threads show where they stand, in their title and with a coloured bar beside their lines: open
   (yellow), answered (blue) or resolved (green). Threads whose text was removed or rewritten say
   that they are outdated.

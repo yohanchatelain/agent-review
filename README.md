@@ -76,8 +76,9 @@ Submit lists the agents it can reach, the last one used first:
 - **In a new terminal:** starts Claude Code or Codex in the workspace, if installed. Add others, or
   options, with `agentReview.agents`, for example `{ "name": "Claude Code", "command": "claude --permission-mode plan" }`.
 - **Claude Code panel**, if that extension is installed: the prompt is filled in, press Enter there.
-- **Codex panel**, if that extension is installed: it opens and the prompt is copied. Codex does not
-  let other extensions fill it in, so paste it there and press Enter. Codex in a terminal needs no paste.
+
+The Codex panel is not offered, because Codex does not let other extensions fill in its prompt: use
+Codex in a terminal.
 
 VS Code cannot reach agents in terminals outside it: paste the request there, or point the agent at
 `.agent-review/latest.md`.
