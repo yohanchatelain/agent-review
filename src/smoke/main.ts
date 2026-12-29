@@ -482,6 +482,43 @@ const cases: Case[] = [
     }
   }],
 
+  ['a review is handed to an agent in a new terminal, then to the running one', async () => {
+    // Logs its arguments, then each line typed into it.
+    const agent = await writeFile('bin/fakeagent', '#!/bin/sh\necho "arg:$#:$1" >> agent.log\nwhile read -r line; do echo "typed:$line" >> agent.log; done\n');
+    await fs.chmod(agent, 0o755);
+    const log = () => fs.readFile(path.join(root(), 'agent.log'), 'utf8').catch(() => '');
+    const settings = vscode.workspace.getConfiguration('agentReview');
+    await settings.update('agents', [{ name: 'Fake', command: agent }], vscode.ConfigurationTarget.Global);
+    const submitTo = (to: string): Thenable<string> => vscode.commands.executeCommand('agentReview.submit', { verdict: 'Comment', to });
+    try {
+      await commentOn(await writeFile('handover.ts', FN), 1, 1, 'x');
+      const first = path.basename(await submitTo('new:Fake'));
+      await waitFor('the agent to start', async () => (await log()).includes('arg:'));
+      assert.match(await log(), /^arg:1:Read the code review request in \.agent-review\/review-/, 'the prompt is one argument');
+      assert.ok((await log()).includes(first));
+      await submitTo('running:Fake');
+      await waitFor('the typed prompt', async () => (await log()).includes('typed:'));
+      assert.match(await log(), /typed:Read the code review request in \/.*\.agent-review\/review-\d+-\d+\.md and address every comment/);
+
+      // With the agent gone, its shell must not get anything.
+      const terminal = vscode.window.terminals.find((t) => t.name === 'Fake')!;
+      terminal.sendText('\u0004', false);
+      await waitFor('the agent to quit', async () => {
+        await fs.rm(path.join(root(), 'back'), { force: true });
+        terminal.sendText('touch back');
+        await new Promise((r) => setTimeout(r, 300));
+        return fs.access(path.join(root(), 'back')).then(() => true);
+      });
+      const before = await log();
+      await submitTo('running:Fake');
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(await log(), before);
+      terminal.dispose();
+    } finally {
+      await settings.update('agents', undefined, vscode.ConfigurationTarget.Global);
+    }
+  }],
+
   ['discard all', async () => {
     const file = await writeFile('discard.ts', FN);
     await commentOn(file, 1, 1, 'a');

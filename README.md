@@ -19,7 +19,7 @@ sent to GitHub.
   verdict and overall instructions, then:
   - writes `.agent-review/review-<time>.md` and `.agent-review/latest.md`,
   - copies the request to the clipboard,
-  - runs `agentReview.sendCommand` if set.
+  - offers to send it to an agent (see below), or runs `agentReview.sendCommand` if set.
 - **Agent Review: Preview review request** shows the request without submitting.
 
 Open threads are saved in `.agent-review/review.json` and restored on reload. That folder
@@ -47,8 +47,19 @@ shown: its file stays in the folder.
 
 ## Sending to an agent
 
-Leave `agentReview.sendCommand` empty and paste the request, or point an agent at
-`.agent-review/latest.md`. To send it automatically, set a shell command. It runs from the
+Submit lists the agents it can reach, the last one used first:
+
+- **Running in a VS Code terminal:** the agent is told where the request is, at once. Its prompt must
+  be empty and waiting: anything typed while it shows a question would answer that question. Not
+  available on Windows.
+- **In a new terminal:** starts Claude Code or Codex in the workspace, if installed. Add others, or
+  options, with `agentReview.agents`, for example `{ "name": "Claude Code", "command": "claude --permission-mode plan" }`.
+- **Claude Code panel**, if that extension is installed: the prompt is filled in, press Enter there.
+
+VS Code cannot reach agents in terminals outside it: paste the request there, or point the agent at
+`.agent-review/latest.md`.
+
+To always send reviews the same way, without the list, set `agentReview.sendCommand` to a shell command. It runs from the
 workspace root with the request on stdin and its path in `$AGENT_REVIEW_FILE`. Examples:
 
 ```sh
@@ -68,6 +79,7 @@ If the command fails, the request is still saved and on the clipboard, and its o
 | `agentReview.reviewerName` | `Reviewer` | Name shown on your comments. |
 | `agentReview.agentName` | `Agent` | Name shown on the agent's replies. |
 | `agentReview.preamble` | instructions to address each numbered comment | Text at the top of every request. |
+| `agentReview.agents` | Claude Code, Codex | Terminal agents offered on submit. |
 | `agentReview.sendCommand` | empty | Shell command run on submit (see above). |
 | `agentReview.contextLines` | `0` | Lines of surrounding code quoted before and after each comment. |
 

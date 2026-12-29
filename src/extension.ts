@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs/promises';
-import { mkdirSync, watch } from 'fs';
+import { constants, mkdirSync, watch } from 'fs';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { Agent, agentIn, parsePs, promptFor } from './agents';
 import { Anchor, Selection, capture, findSelection, relocate, select, shift, shiftSelection } from './anchor';
 import {
   ReviewFile,
@@ -85,6 +86,7 @@ function author(): vscode.CommentAuthorInformation {
 }
 
 let fallbackRoot: string | undefined;
+let memory: vscode.Memento;
 
 /** Workspace root, or the extension's global storage when no folder is open:
  * without a fallback, saving would silently do nothing in a single-file window. */
@@ -673,12 +675,150 @@ function sendTo(command: string, file: string, md: string): Promise<void> {
   });
 }
 
+// ---------- handing the request to an agent ----------
+
+/** Somewhere the review can go. `key` identifies the choice, to offer it first next time. */
+interface Target extends vscode.QuickPickItem {
+  key: string;
+  /** Returns false if it could not be handed over. */
+  send(file: string): Promise<boolean>;
+}
+
+function agents(): Agent[] {
+  const list = config().get<unknown>('agents');
+  if (!Array.isArray(list)) return [];
+  return list.filter((a) => typeof a?.name === 'string' && typeof a?.command === 'string' && a.command.trim() !== '');
+}
+
+/** The request's path from the workspace root, where new agents start, and in full. */
+function pathsOf(file: string): { relative: string[]; full: string[] } {
+  const relative = vscode.workspace.workspaceFolders ? [`${STATE_DIR}/${path.basename(file)}`] : [];
+  return { relative: [...relative, file], full: [file, ...relative] };
+}
+
+async function onPath(name: string): Promise<boolean> {
+  if (path.isAbsolute(name)) return fs.access(name, constants.X_OK).then(() => true, () => false);
+  const endings = process.platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    for (const ending of endings) {
+      if (await fs.access(path.join(dir, name + ending), constants.X_OK).then(() => true, () => false)) return true;
+    }
+  }
+  return false;
+}
+
+async function agentInTerminal(terminal: vscode.Terminal): Promise<Agent | undefined> {
+  const pid = await terminal.processId;
+  if (!pid || terminal.exitStatus || process.platform === 'win32') return undefined;
+  try {
+    const { stdout } = await run('ps', ['-axo', 'pid=,ppid=,stat=,args='], { maxBuffer: 16 * 1024 * 1024 });
+    return agentIn(pid, parsePs(stdout), agents());
+  } catch (e) {
+    output.appendLine(`ps failed: ${e}`);
+    return undefined;
+  }
+}
+
+async function typeInto(terminal: vscode.Terminal, agent: Agent, file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).full);
+  // The agent may have quit since the list was shown: its shell must not get the text.
+  if (!prompt || (await agentInTerminal(terminal))?.name !== agent.name) return false;
+  terminal.show();
+  terminal.sendText(prompt, false);
+  // Text and Enter in one go can be taken for a paste, which is not submitted.
+  await new Promise((r) => setTimeout(r, 300));
+  terminal.sendText('', true);
+  return true;
+}
+
+async function startAgent(agent: Agent, file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).relative);
+  if (!prompt) return false;
+  const terminal = vscode.window.createTerminal({ name: agent.name, cwd: root() });
+  terminal.show();
+  terminal.sendText(`${agent.command.trim()} "${prompt}"`);
+  return true;
+}
+
+const CLAUDE_EXTENSION = 'anthropic.claude-code';
+
+/** The Claude Code extension opens links with a prompt filled in, for the user to send. */
+async function openClaudePanel(file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).relative);
+  if (!prompt) return false;
+  const link = vscode.Uri.from({
+    scheme: vscode.env.uriScheme, authority: CLAUDE_EXTENSION, path: '/open', query: `prompt=${encodeURIComponent(prompt)}`,
+  });
+  // asExternalUri makes the link come back to this window.
+  return vscode.env.openExternal(await vscode.env.asExternalUri(link));
+}
+
+async function targets(): Promise<Target[]> {
+  const list: Target[] = [];
+  for (const terminal of vscode.window.terminals) {
+    const agent = await agentInTerminal(terminal);
+    if (!agent) continue;
+    list.push({
+      key: `running:${agent.name}`,
+      label: `$(terminal) ${agent.name}, running in terminal “${terminal.name}”`,
+      detail: 'Sent at once. Its prompt must be empty and waiting for input.',
+      send: (file) => typeInto(terminal, agent, file),
+    });
+  }
+  if (vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
+    list.push({
+      key: 'panel:claude',
+      label: '$(comment-discussion) Claude Code panel',
+      detail: 'Opens a new conversation with the prompt filled in: press Enter there to send it.',
+      send: openClaudePanel,
+    });
+  }
+  for (const agent of agents()) {
+    if (!(await onPath(agent.command.trim().split(/\s+/)[0]))) continue;
+    list.push({
+      key: `new:${agent.name}`,
+      label: `$(add) ${agent.name}, in a new terminal`,
+      detail: `Runs \`${agent.command.trim()}\` in the workspace.`,
+      send: (file) => startAgent(agent, file),
+    });
+  }
+  const last = memory.get<string>('lastTarget');
+  return [...list.filter((t) => t.key === last), ...list.filter((t) => t.key !== last)];
+}
+
+/** Hand the request over. Returns what to tell the user about it, or '' if it was not sent. */
+async function handOver(file: string, to?: string): Promise<string> {
+  const list = await targets();
+  let target = list.find((t) => t.key === to);
+  if (to === undefined) {
+    if (list.length === 0) return '';
+    const copy: Target = { key: 'copy', label: '$(clippy) Nobody: I will paste it myself', send: async () => false };
+    target = await vscode.window.showQuickPick([...list, copy], {
+      title: 'Submit review',
+      placeHolder: 'Send it to… (it is already saved and copied)',
+      ignoreFocusOut: true,
+    });
+    if (!target || target === copy) return '';
+    await memory.update('lastTarget', target.key);
+  }
+  const name = target?.label.replace(/^\$\([\w-]+\) /, '') ?? to;
+  try {
+    if (target && (await target.send(file))) return target.key === 'panel:claude' ? ', and opened in the Claude Code panel' : `, and sent to ${name}`;
+  } catch (e) {
+    output.appendLine(`sending to ${name} failed: ${e}`);
+  }
+  vscode.window.showWarningMessage(`Agent Review: could not send to ${name}. The request is on the clipboard: paste it there.`);
+  return '';
+}
+
 type After = 'resolve' | 'delete';
 
 interface SubmitArgs {
   verdict: string;
   summary?: string;
   after?: After;
+  /** Key of a Target. Without it, a scripted submit sends to nobody but `sendCommand`. */
+  to?: string;
 }
 
 /**
@@ -714,11 +854,13 @@ async function submit(args?: unknown): Promise<string | undefined> {
   if (command) {
     try {
       await sendTo(command, file, built.md);
-      sent = ' and sent';
+      sent = ', and sent';
     } catch (e) {
       output.show(true);
       vscode.window.showErrorMessage(`Agent Review: send command failed (${e}). The request is still saved and on the clipboard.`);
     }
+  } else if (!given || given.to !== undefined) {
+    sent = await handOver(file, given?.to);
   }
 
   if (given) {
@@ -729,7 +871,7 @@ async function submit(args?: unknown): Promise<string | undefined> {
   const answered = snapshot().filter((t) => !t.resolved && isAnswered(t)).length;
   const left = answered ? ` ${plural(answered, 'thread')} already answered by the agent left out.` : '';
   const choice = await vscode.window.showInformationMessage(
-    `Review with ${plural(built.sent.length, 'comment')} saved${sent} and copied to the clipboard.${left}`,
+    `Review with ${plural(built.sent.length, 'comment')} saved and copied to the clipboard${sent}.${left}`,
     'Open',
     'Resolve submitted',
     'Delete submitted',
@@ -910,6 +1052,7 @@ function updateNote(note: Note, fn: (n: Note) => void) {
 
 export function activate(context: vscode.ExtensionContext) {
   fallbackRoot = context.globalStorageUri.fsPath;
+  memory = context.globalState;
   output = vscode.window.createOutputChannel('Agent Review');
   controller = vscode.comments.createCommentController(CONTROLLER, 'Agent Review');
   controller.options = {

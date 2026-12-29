@@ -267,10 +267,27 @@
           "default": "Address every numbered comment below. Each one quotes the code it refers to as `path:line`. A ```suggestion block is the exact replacement for the quoted lines: apply it, or explain why not. Answer every comment, by its number or in its reply file, with what you did.",
           "description": "Instructions placed at the top of every review request."
         },
+        "agentReview.agents": {
+          "type": "array",
+          "scope": "machine",
+          "default": [
+            { "name": "Claude Code", "command": "claude" },
+            { "name": "Codex", "command": "codex" }
+          ],
+          "items": {
+            "type": "object",
+            "required": ["name", "command"],
+            "properties": {
+              "name": { "type": "string", "description": "Name shown in the list." },
+              "command": { "type": "string", "description": "Command that starts the agent and accepts a prompt as its last argument." }
+            }
+          },
+          "markdownDescription": "Terminal agents offered on submit, both already running in a VS Code terminal and in a new one. `command` must accept a prompt as its last argument."
+        },
         "agentReview.sendCommand": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Optional shell command run on submit, from the workspace root. The review request is on stdin and its path is in `$AGENT_REVIEW_FILE`. Leave empty to only write the file and copy it to the clipboard."
+          "markdownDescription": "Optional shell command run on submit, from the workspace root. The review request is on stdin and its path is in `$AGENT_REVIEW_FILE`. When set, it replaces the list of agents. Leave empty to choose an agent on submit."
         },
         "agentReview.contextLines": {
           "type": "number",

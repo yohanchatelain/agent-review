@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Submit can hand the review to an agent directly: one already running in a VS Code terminal, a new
+  terminal (Claude Code or Codex, more with `agentReview.agents`), or the Claude Code panel.
+
 - The agent can answer in the comment threads: the request names a reply file for each comment, and
   what the agent writes there shows up in the thread. **Go to next agent reply** walks through the
   answers. Answered threads are left out of the next request until you reply.
