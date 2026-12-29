@@ -77,7 +77,7 @@ Submit lists the agents it can reach, the last one used first:
   options, with `agentReview.agents`, for example `{ "name": "Claude Code", "command": "claude --permission-mode plan" }`.
 - **Claude Code panel**, if that extension is installed: the prompt is filled in, press Enter there.
 - **Codex panel**, if that extension is installed: the review is attached to the current chat. Codex
-  does not let other extensions fill in the prompt, so type a short message and press Enter.
+  does not let other extensions fill in the prompt, so it is copied: paste it there and press Enter.
 
 VS Code cannot reach agents in terminals outside it: paste the request there, or point the agent at
 `.agent-review/latest.md`.

@@ -780,10 +780,14 @@ async function openClaudePanel(file: string): Promise<boolean> {
 const CODEX_EXTENSION = 'openai.chatgpt';
 const CODEX_ATTACH = 'chatgpt.addFileToThread';
 
-/** The Codex extension has no way to fill in a prompt, but it can attach a file. */
+/** The Codex extension has no way to fill in a prompt, but it can attach a file. The
+ * prompt goes on the clipboard, in place of the request, which is attached. */
 async function attachToCodex(file: string): Promise<boolean> {
+  const prompt = promptFor(pathsOf(file).relative);
+  if (!prompt) return false;
   await vscode.extensions.getExtension(CODEX_EXTENSION)?.activate();
   await vscode.commands.executeCommand(CODEX_ATTACH, vscode.Uri.file(file));
+  await vscode.env.clipboard.writeText(prompt);
   return true;
 }
 
@@ -812,7 +816,7 @@ async function targets(): Promise<Target[]> {
     list.push({
       key: 'panel:codex',
       label: '$(comment-discussion) Codex panel',
-      detail: 'Attaches the review to the current Codex chat: type a message such as “Address this review”, then press Enter.',
+      detail: 'Attaches the review to the current Codex chat and copies a prompt: paste it there, then press Enter.',
       send: attachToCodex,
     });
   }
@@ -829,33 +833,37 @@ async function targets(): Promise<Target[]> {
   return [...list.filter((t) => t.key === last), ...list.filter((t) => t.key !== last)];
 }
 
-/** Hand the request over. Returns what to tell the user about it, or '' if it was not sent. */
+const COPIED = 'saved and copied to the clipboard';
+
+/** Hand the request over. Returns what to tell the user became of it. */
 async function handOver(file: string, to?: string): Promise<string> {
   const list = await targets();
   let target = list.find((t) => t.key === to);
   if (to === undefined) {
-    if (list.length === 0) return '';
+    if (list.length === 0) return COPIED;
     const copy: Target = { key: 'copy', label: '$(clippy) Nobody: I will paste it myself', send: async () => false };
     target = await vscode.window.showQuickPick([...list, copy], {
       title: 'Submit review',
       placeHolder: 'Send it to… (it is already saved and copied)',
       ignoreFocusOut: true,
     });
-    if (!target || target === copy) return '';
+    if (!target || target === copy) return COPIED;
     await memory.update('lastTarget', target.key);
   }
   const name = target?.label.replace(/^\$\([\w-]+\) /, '') ?? to;
   try {
     if (target && (await target.send(file))) {
-      if (target.key === 'panel:claude') return ', and opened in the Claude Code panel';
-      if (target.key === 'panel:codex') return ', and attached to the Codex chat';
-      return `, and sent to ${name}`;
+      if (target.key === 'panel:claude') return `${COPIED}, and opened in the Claude Code panel`;
+      if (target.key === 'panel:codex') {
+        return 'attached to the Codex chat. To send it, paste in the Codex message box (the prompt is on the clipboard) and press Enter';
+      }
+      return `${COPIED}, and sent to ${name}`;
     }
   } catch (e) {
     output.appendLine(`sending to ${name} failed: ${e}`);
   }
   vscode.window.showWarningMessage(`Agent Review: could not send to ${name}. The request is on the clipboard: paste it there.`);
-  return '';
+  return COPIED;
 }
 
 type After = 'resolve' | 'delete';
@@ -897,17 +905,17 @@ async function submit(args?: unknown): Promise<string | undefined> {
   await vscode.env.clipboard.writeText(built.md);
 
   const command = (config().get<string>('sendCommand') ?? '').trim();
-  let sent = '';
+  let outcome = COPIED;
   if (command) {
     try {
       await sendTo(command, file, built.md);
-      sent = ', and sent';
+      outcome = `${COPIED}, and sent`;
     } catch (e) {
       output.show(true);
       vscode.window.showErrorMessage(`Agent Review: send command failed (${e}). The request is still saved and on the clipboard.`);
     }
   } else if (!given || given.to !== undefined) {
-    sent = await handOver(file, given?.to);
+    outcome = await handOver(file, given?.to);
   }
 
   if (given) {
@@ -918,7 +926,7 @@ async function submit(args?: unknown): Promise<string | undefined> {
   const answered = snapshot().filter((t) => !t.resolved && isAnswered(t)).length;
   const left = answered ? ` ${plural(answered, 'thread')} already answered by the agent left out.` : '';
   const choice = await vscode.window.showInformationMessage(
-    `Review with ${plural(built.sent.length, 'comment')} saved and copied to the clipboard${sent}.${left}`,
+    `Review with ${plural(built.sent.length, 'comment')} ${outcome}.${left}`,
     'Open',
     'Resolve submitted',
     'Delete submitted',
